@@ -2,15 +2,17 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 import logging
+import re
 import sqlite3
 import struct
 
 from barcodes import build_ean13
+from label_layout import ASSET_REQUEST_SIZES, FORMAT_LENGTHS, Frame, LabelAssets, PositionedImage, PositionedText
 from weighing import MAX_GRAMS, MIN_GRAMS
 
 
-FORMAT_LENGTHS = (30, 40, 50, 60, 40, 60, 80, 90, 100, 120)
 PREFIX_DEFAULTS = (20, 21, 29)
 PRINTER_FAULTS = {"ready", "paper-out", "head-open", "not-positioned", "overheat",
                   "overheat-during", "incomplete", "remove"}
@@ -47,6 +49,7 @@ PRINT_REQUEST_SIZES = {
     0x77: 7,  # Write prefix
     **dict.fromkeys(SETTINGS, 5),
     **{command + 1: 5 + setting[2] for command, setting in SETTINGS.items()},
+    **ASSET_REQUEST_SIZES,
 }
 
 
@@ -61,6 +64,9 @@ class LabelProduct:
     format_override: int = 0
     structure_override: int = 0
     prefix_override: int = 0
+    message: int = 0
+    image_mask: int = 0
+    certificate: str = ""
 
 
 @dataclass(frozen=True)
@@ -71,6 +77,9 @@ class Label:
     lines: tuple[str, ...]
     ean13: str = ""
     ean5: str = ""
+    elements: tuple[PositionedText | PositionedImage | Frame, ...] = ()
+    barcode_at: tuple[int, int, int] | None = None
+    test_line: bool = False
 
 
 def prefix(catalog, index):
@@ -82,7 +91,8 @@ def money(value, point):
 
 
 class Printer:
-    def __init__(self, renderer=None):
+    def __init__(self, catalog, renderer=None):
+        self.assets = LabelAssets(catalog)
         self.renderer = renderer
         self.fault = "ready"
         self.label_present = False
@@ -104,6 +114,8 @@ class Printer:
 
     def execute(self, command, scale, payload):
         catalog = scale.catalog
+        if command in ASSET_REQUEST_SIZES:
+            return self.assets.execute(command, payload)
         if command in SETTINGS:
             name, default, width, _ = SETTINGS[command]
             return 0, catalog.get_setting(name, default).to_bytes(width, "little")
@@ -251,11 +263,16 @@ class Printer:
 
     def make_sale_label(self, scale, item, amount, cost, *, total=False):
         catalog = scale.catalog
-        layout = item.format_override - 1 if item.format_override else catalog.get_setting("label_format")
-        if layout >= len(FORMAT_LENGTHS):
+        layout_number = item.format_override - 1 if item.format_override else catalog.get_setting("label_format")
+        layout = self.assets.layout(layout_number)
+        if not layout.length:
             return 7, None
+        custom = layout_number >= len(FORMAT_LENGTHS)
         prepack = bool(catalog.get_setting("prepack"))
         structure = item.structure_override or catalog.get_setting("barcode_structure", 7)
+        barcode_at = layout.coords["barcode"]
+        if custom and not (barcode_at[1] and barcode_at[2]):
+            structure = 0
         prefix_type = item.prefix_override - 1 if item.prefix_override else catalog.get_setting("prefix_type")
         logical_number = catalog.get_setting("scale_number", 1)
         piece = scale.weighing.piece
@@ -280,7 +297,19 @@ class Printer:
         fields = catalog.get_setting("print_fields", 0xFF)
         point = catalog.get_setting("point", 2)
         number = catalog.get_setting("label_number")
-        lines = list(item.names)
+        names = self.label_names(catalog, item, total=total, prepack=prepack, has_plu=bool(scale.weighing.plu))
+        kind = "total" if total else "product"
+        certificate = "" if item.certificate.startswith("%") else item.certificate
+        images = self.assets.images(item.image_mask, certificate)
+        if custom:
+            values = self.custom_values(scale, item, names, amount, cost, now, expires, total=total)
+            currencies = self.assets.currencies() if fields & 0x80 else None
+            elements = layout.elements(values, images, currencies)
+            if not elements and not ean13:
+                return 7, None
+            return 0, Label(kind, number, layout.length, (), ean13, ean5, elements, barcode_at, layout.test_line)
+
+        lines = list(names)
         if fields & 0x40:
             price = money(scale.weighing.price, point)
             lines.append(f"Стоимость: {money(cost, point)}" if total
@@ -301,8 +330,73 @@ class Printer:
                                                   f"№{number:04d}" if fields & 4 else "") if part)
         if identifiers:
             lines.append(identifiers)
-        kind = "total" if total else "product"
-        return 0, Label(kind, number, FORMAT_LENGTHS[layout], tuple(lines), ean13, ean5)
+        return 0, Label(kind, number, layout.length, tuple(lines), ean13, ean5, layout.elements({}, images))
+
+    def label_names(self, catalog, item, *, total, prepack, has_plu):
+        if total and not prepack:
+            return (self.assets.text(0x92) or "Итоговая этикетка",)
+        if not has_plu:
+            return (self.assets.text(0x90) or "Товар",)
+        return item.names[:catalog.get_setting("name_lines", 2)]
+
+    def custom_values(self, scale, item, names, amount, cost, now, expires, *, total):
+        catalog = scale.catalog
+        weight = scale.weighing
+        prepack = catalog.get_setting("prepack")
+        point = catalog.get_setting("point", 2)
+        fields = catalog.get_setting("print_fields", 0xFF)
+        selected = weight.plu if not total or prepack else 0
+        values = {
+            "name": names, "shop": tuple(self.assets.text(0x94, i) for i in (1, 2)),
+            "date": (f"{now:%d.%m.%y}",) if fields & 1 else (),
+            "time": (f"{now:%H:%M:%S}",) if fields & 2 else (),
+            "expires": (f"{expires:%d.%m.%y}",) if expires and fields & 0x20 else (),
+            "number": (f"{catalog.get_setting('label_number'):04d}",) if fields & 4 else (),
+            "scale": (str(catalog.get_setting("scale_number", 1)),) if fields & 8 else (),
+            "group": (str(item.group),) if selected else (),
+            "plu": (str(selected),), "code": (str(item.code),),
+            "purchases": (str(scale.summator.count),) if total else (),
+            "packed_title": ("Упаковано",), "expires_title": ("Годен до",),
+            "amount_title": ("Кол-во" if weight.piece else "Масса",),
+            "price_title": ("Цена, руб/шт" if weight.piece else "Цена, руб/кг",),
+            "cost_title": ("Стоимость",), "shelf_title": ("Срок годности",),
+            "manufactured_title": ("Дата изготовления",), "gross_title": ("Масса брутто",),
+        }
+        if not total or prepack:
+            values["amount"] = (str(amount) if weight.piece else self.kilograms(amount),)
+        if fields & 0x40:
+            values["cost"] = (money(cost, point),)
+            if not total:
+                values["price"] = (money(weight.price, point),)
+        if selected:
+            values["manufactured"] = (f"{item.manufactured or now:%d.%m.%y}",)
+            if item.shelf_days:
+                values["shelf_days"] = (str(item.shelf_days),)
+        if not total and not weight.piece:
+            values["gross"] = (self.kilograms(max(0, weight.gross)),)
+            if fields & 0x10:
+                values["tare"] = (self.kilograms(weight.tare),)
+            if re.fullmatch(r"%([0-9]{2}|[0-9]\.[0-9])", item.certificate):
+                net = round(amount * (100 - Decimal(item.certificate[1:])) / 100)
+                values["calculated_net"] = (self.kilograms(net),)
+        exchange_rate = catalog.get_setting("exchange_rate", 100)
+        if fields & 0x40 and weight.currency_enabled and exchange_rate:
+            converted = (cost * 10 ** point + exchange_rate // 2) // exchange_rate
+            values["equivalent"] = (money(converted, point),)
+        _, max_messages, lines = catalog.capacity
+        if 1 <= item.message <= max_messages:
+            values["message"] = tuple(
+                self.assets.decode_message(item.message, line) for line in range(1, lines + 1)
+            )
+        for index in range(1, 6):
+            text = self.assets.text(0x99, index)
+            if text:
+                values[f"text{index}"] = (text,)
+        return values
+
+    @staticmethod
+    def kilograms(grams):
+        return f"{grams // 1000},{grams % 1000:03d}"
 
     @staticmethod
     def make_addon(mode, amount, piece, expires, shelf_days):

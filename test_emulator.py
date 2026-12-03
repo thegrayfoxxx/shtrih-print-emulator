@@ -7,6 +7,7 @@ import unittest
 
 from scale import Scale
 from barcodes import build_ean13
+from label_layout import PositionedImage, PositionedText
 from udp import UdpProtocol
 
 
@@ -479,6 +480,80 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.key(0x15), b"\0")
         self.assertEqual(self.scale.printer.last_label.number, 2)
         self.assertEqual(self.command(0x61), b"\0" + struct.pack("<III", 2800, 0, 0))
+
+    def test_custom_layout_uses_protocol_coordinates_fonts_and_graphics(self):
+        layout = bytearray(54)
+        layout[0] = 45
+        layout[1:3] = bytes((2, 4))
+        layout[25:27] = bytes((30, 8))
+        layout[27:30] = bytes((3, 31, 8))
+        layout[40:42] = bytes((8, 20))
+        self.assertEqual(self.command(0xA1, b"\x09" + layout), bytes((126,)))
+        self.assertEqual(self.command(0xA1, b"\x0a" + layout), b"\0")
+        self.assertEqual(self.command(0xA0, b"\x0a"), b"\0" + layout)
+        extra = bytearray(40)
+        extra[20:22] = bytes((12, 15))
+        extra[30], extra[39] = 1, 0xAB
+        self.assertEqual(self.command(0xA3, b"\x0a" + extra), b"\0")
+        self.assertEqual(self.command(0xA2, b"\x0a"), b"\0" + extra)
+        fonts = bytearray(39)
+        fonts[0] = fonts[12] = 5
+        self.assertEqual(self.command(0xA5, b"\x0a" + fonts), b"\0")
+        self.assertEqual(self.command(0xA4, b"\x0a"), b"\0" + fonts)
+        self.assertEqual(self.command(0xA6), b"\0\x7f\0")
+        self.assertEqual(len(self.command(0xA7)), 32)
+        user_text = "Состав".encode("cp1251").ljust(30, b"\0")
+        self.assertEqual(self.command(0x9A, b"\x01" + user_text), b"\0")
+        self.assertEqual(self.command(0x99, b"\x01"), b"\0" + user_text)
+        currency = b"\xff\xf0" * 24
+        self.assertEqual(self.command(0xC2, b"\x01\x30" + currency[:-1]), bytes((121,)))
+        self.assertEqual(self.command(0xC2, b"\x01\x01\x80"), bytes((163,)))
+        self.assertEqual(self.command(0xC2, b"\x01\x30" + currency), b"\0")
+        logo = b"\x80" * 8
+        self.assertEqual(self.command(0xC0, b"\x01\x01\x01\x01" + logo.ljust(100, b"\0")), b"\0")
+        self.assertEqual(self.command(0xC3, b"\x01\x0b\x15"), b"\0")
+        fields = bytearray(extended_product(800))
+        fields[72] = 1
+        fields[73:77] = b"AB12"
+        self.assertEqual(self.command(0x57, b"\x01\0" + fields), b"\0")
+        self.assertEqual(self.special(0x37, b"\x01\0"), b"\0")
+        self.assertEqual(self.command(0x71, b"\x0a"), b"\0")
+        self.scale.set_mass(1250)
+        self.assertEqual(self.special(0x41)[0], 0)
+        label = self.scale.printer.last_label
+        self.assertEqual((label.length_mm, label.barcode_at, label.test_line), (45, (3, 31, 8), True))
+        self.assertEqual(label.elements, (
+            PositionedText((2, 4), ("Яблоки",), 5),
+            PositionedText((30, 8), ("  10,00",), 5, currency),
+            PositionedText((12, 15), ("Состав",), 0),
+            PositionedImage((11, 21), (1, 1), logo, "AB12"),
+        ))
+
+    def test_graphic_upload_is_atomic_and_label_settings_persist(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "scale.sqlite"
+            with closing(Scale(database=path)) as scale:
+                protocol = UdpProtocol(scale)
+
+                def send(code, payload):
+                    return protocol.reply(request(code, b"0030" + payload), HOST)[3:]
+
+                layout = bytes((43, 0, 2)) + bytes(51)
+                self.assertEqual(send(0xA1, b"\x0a" + layout), b"\0")
+                chunk1 = b"\x02\x0a\x01\x01" + b"\x55" * 100
+                chunk2 = b"\x02\x0a\x01\x02" + b"\xaa" * 100
+                self.assertEqual(send(0xC0, chunk2), bytes((164,)))
+                self.assertEqual(send(0xC0, chunk1), b"\0")
+                self.assertEqual(send(0xC5, b"\x01"), bytes(3))
+                self.assertEqual(send(0xC0, chunk2), b"\0")
+                self.assertEqual(send(0xC0, chunk2), b"\0")
+                self.assertEqual(send(0xC0, chunk1), b"\0")
+            with closing(Scale(database=path)) as scale:
+                self.assertEqual(scale.execute(0xA0, b"\xa00030\x0a"), (0, layout))
+                self.assertEqual(scale.execute(0xC5, b"\xc50030\x01"), (0, b"\x02\x0a"))
+                dimensions, pixels = scale.printer.assets.images(1, "")["image1"][1:3]
+                self.assertEqual(dimensions, (2, 10))
+                self.assertEqual(pixels, b"\x55" * 100 + b"\xaa" * 60)
 
 
 if __name__ == "__main__":

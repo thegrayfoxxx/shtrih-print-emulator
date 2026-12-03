@@ -24,7 +24,8 @@ UNAVAILABLE_DURING_FAST_LOAD = {
     0x09, 0x0A, 0x13, 0x18, 0x19, 0x1A, 0x5A, 0x5B, 0x8C, 0x8D, 0xD0, 0xD1, 0xD2,
     0xD3, 0xD4, 0xD5, 0x2B, 0x2C, 0x2F, *WEIGHING_REQUEST_SIZES, *SUMMATOR_REQUEST_SIZES,
     0x60, 0x61, 0x80, 0x81, 0x82, 0x83, 0x86, 0x87, 0x88, 0x89, 0xB0, 0xB1,
-    *(command for command in PRINT_REQUEST_SIZES if command not in (0x25, 0x27, 0x4A)),
+    *(command for command in PRINT_REQUEST_SIZES
+      if command not in (0x25, 0x27, 0x4A, 0x90, 0x92, 0x94, 0x99, 0xA0, 0xA2, 0xA4, 0xA6, 0xC0, 0xC2)),
 }
 BLOCKED_WHILE_PREPACKING = {0x33, 0x35, 0x37}
 
@@ -125,7 +126,7 @@ class Scale:
         self.weighing = Weighing()
         self.summator = Summator()
         self.keyboard = Keyboard()
-        self.printer = Printer(renderer)
+        self.printer = Printer(self.catalog, renderer)
         self.pending_mass = None
 
     def close(self):
@@ -170,6 +171,10 @@ class Scale:
                 return 121, b""
             if not 1 <= count <= maximum:
                 return 124, b""
+        elif command == 0xC2:
+            header_size = REQUEST_SIZES[command]
+            if len(request) < header_size or len(request) != header_size + request[6]:
+                return 121, b""
         elif command not in REQUEST_SIZES:
             return 120, b""
         elif len(request) != REQUEST_SIZES[command]:
@@ -402,7 +407,9 @@ class Scale:
         data = self.catalog.read_product(self.weighing.plu)
         if data is None:
             return LabelProduct()
-        code, name, second, _, priorities, shelf_days, _, group, _, flags, _, expires = EXTENDED_PRODUCT.unpack(data)
+        code, name, second, _, priorities, shelf_days, _, group, message, flags, certificate, expires = (
+            EXTENDED_PRODUCT.unpack(data)
+        )
         names = tuple(
             text.rstrip(b" \0").decode("cp1251", errors="replace")
             for text in (name, second) if text.rstrip(b" \0")
@@ -421,6 +428,7 @@ class Scale:
             code=code, names=names or ("Товар",), group=group, shelf_days=shelf_days,
             expires=expiry, manufactured=manufactured, format_override=priorities & 15,
             structure_override=priorities >> 4, prefix_override=(flags >> 4) & 7,
+            message=message, image_mask=flags & 15, certificate=certificate.rstrip(b" \0").decode("ascii", "replace"),
         )
 
     def select_product(self, plu):

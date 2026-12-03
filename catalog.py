@@ -23,6 +23,9 @@ class Catalog:
                 CREATE TABLE IF NOT EXISTS settings (
                     name TEXT PRIMARY KEY, value INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS label_data (
+                    name TEXT PRIMARY KEY, data BLOB NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS products (
                     plu INTEGER PRIMARY KEY, code INTEGER NOT NULL, data BLOB NOT NULL
                 );
@@ -49,6 +52,16 @@ class Catalog:
         self.db.execute(
             "INSERT INTO settings VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
             (name, value),
+        )
+
+    def label_data(self, name, default=b""):
+        row = self.db.execute("SELECT data FROM label_data WHERE name = ?", (name,)).fetchone()
+        return default if row is None else row[0]
+
+    def set_label_data(self, name, data):
+        self.db.execute(
+            "INSERT INTO label_data VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET data = excluded.data",
+            (name, data),
         )
 
     @property
