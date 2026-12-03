@@ -5,3 +5,4 @@ __pycache__/
 /scale.sqlite-journal
 /scale.sqlite-shm
 /scale.sqlite-wal
+/labels/

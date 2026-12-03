@@ -7,6 +7,7 @@ from time import monotonic
 
 from catalog import Catalog, LAYOUTS
 from keyboard import KEYBOARD_REQUEST_SIZES, Keyboard
+from printer import PRINT_REQUEST_SIZES, LabelProduct, Printer
 from weighing import (
     MAX_GRAMS, MAX_PRICE, MAX_TARE_GRAMS, SPECIAL_PASSWORD_COMMANDS, SUMMATOR_REQUEST_SIZES,
     WEIGHING_REQUEST_SIZES, Summator, Weighing, round_ratio,
@@ -23,6 +24,7 @@ UNAVAILABLE_DURING_FAST_LOAD = {
     0x09, 0x0A, 0x13, 0x18, 0x19, 0x1A, 0x5A, 0x5B, 0x8C, 0x8D, 0xD0, 0xD1, 0xD2,
     0xD3, 0xD4, 0xD5, 0x2B, 0x2C, 0x2F, *WEIGHING_REQUEST_SIZES, *SUMMATOR_REQUEST_SIZES,
     0x60, 0x61, 0x80, 0x81, 0x82, 0x83, 0x86, 0x87, 0x88, 0x89, 0xB0, 0xB1,
+    *(command for command in PRINT_REQUEST_SIZES if command not in (0x25, 0x27, 0x4A)),
 }
 BLOCKED_WHILE_PREPACKING = {0x33, 0x35, 0x37}
 
@@ -45,6 +47,7 @@ REQUEST_SIZES = {
     **WEIGHING_REQUEST_SIZES,
     **SUMMATOR_REQUEST_SIZES,
     **KEYBOARD_REQUEST_SIZES,
+    **PRINT_REQUEST_SIZES,
     0x50: 84,  # Write basic PLU
     0x51: 7,  # Read basic PLU
     0x52: 58,  # Write message line
@@ -104,7 +107,7 @@ def valid_date(day, month, year):
 
 class Scale:
     def __init__(self, password="0030", *, database=":memory:", serial_number=1,
-                 special_password="0000", clock=monotonic, now=datetime.now):
+                 special_password="0000", clock=monotonic, now=datetime.now, renderer=None):
         self.password = password.encode("ascii")
         self.special_password = special_password.encode("ascii")
         self.serial_number = serial_number
@@ -122,6 +125,7 @@ class Scale:
         self.weighing = Weighing()
         self.summator = Summator()
         self.keyboard = Keyboard()
+        self.printer = Printer(renderer)
         self.pending_mass = None
 
     def close(self):
@@ -133,6 +137,10 @@ class Scale:
         point = self.catalog.get_setting("point", 2)
         prepack = self.catalog.get_setting("prepack")
         exchange_rate = self.catalog.get_setting("exchange_rate", 100)
+        logical_number = self.catalog.get_setting("scale_number", 1)
+        label_number = self.catalog.get_setting("label_number")
+        print_mode = self.catalog.get_setting("print_mode", 1)
+        print_threshold = self.catalog.get_setting("print_threshold")
         weight = self.weighing
         _, cost = weight.cost()
         equivalent = 0
@@ -141,9 +149,11 @@ class Scale:
         now = self.now()
         return (
             struct.pack("<2sH3BHH", b"45", 0, 20, 11, 17, products, messages)
-            + struct.pack("<4BHH2B", lines, MAX_GRAMS // 1000, 4, 1, 0, mode, submode, keyboard)
+            + struct.pack("<4BHH2B", lines, MAX_GRAMS // 1000, 4, logical_number,
+                          label_number, mode, submode, keyboard)
             + bytes((now.day, now.month, now.year % 100, now.hour, now.minute, now.second))
-            + struct.pack("<7BH2B", 0, 1, 0, point, prepack, 1, 1, 0, 0b101, weight.flags)
+            + struct.pack("<7BH2B", 0, 1, 0, point, prepack, 1, print_mode, print_threshold,
+                          self.printer.flags, weight.flags)
             + struct.pack("<hhIIHBB", weight.amount, weight.tare, weight.price, cost, weight.plu,
                           weight.piece, weight.currency_enabled)
             + struct.pack("<II", exchange_rate, equivalent)
@@ -186,7 +196,7 @@ class Scale:
         if not broadcast:
             if self.failed_attempts >= 5:
                 return 170, b""
-            requires_special = command == 0x08 or command in SPECIAL_PASSWORD_COMMANDS
+            requires_special = command in (0x08, 0x41) or command in SPECIAL_PASSWORD_COMMANDS
             password = self.special_password if requires_special else self.password
             if request[1:5] != password:
                 self.failed_attempts += 1
@@ -228,6 +238,8 @@ class Scale:
             return 0, bytes((self.catalog.get_setting("plu_access"),))
         if command in (0x20, 0x29, 0x2B, 0x2F):
             return self.set_display_setting(command, int.from_bytes(request[5:], "little"))
+        if command in PRINT_REQUEST_SIZES:
+            return self.printer.execute(command, self, request[5:])
         if command in KEYBOARD_REQUEST_SIZES:
             return self.keyboard.configure(command, self.catalog, request[5:])
         if command in WEIGHING_REQUEST_SIZES:
@@ -321,11 +333,13 @@ class Scale:
             self.pending_mass = (grams, stable)
         else:
             self.weighing.set_mass(grams, stable)
+            if self.clock() >= self.clear_until:
+                self.printer.consider_auto_print(self)
 
     def set_fast_load(self, enabled):
         self.fast_load = enabled
         if not enabled and self.pending_mass is not None:
-            self.weighing.set_mass(*self.pending_mass)
+            self.set_mass(*self.pending_mass)
             self.pending_mass = None
 
     @property
@@ -349,6 +363,9 @@ class Scale:
             logging.info("Virtual mass: %d g (%s)", grams, "stable" if stable else "unstable")
         elif action == "key":
             logging.info("Key 0x%02X: result %d", value, self.press_key(value))
+        elif action == "printer":
+            self.printer.set_fault(value)
+            logging.info("Printer: %s", value)
         else:
             weight = self.weighing
             error, cost = weight.cost()
@@ -367,6 +384,8 @@ class Scale:
             _, cost = weight.cost()
             with self.catalog.db:
                 self.catalog.record_sale(weight.plu, weight.piece, cost, weight.amount)
+        if not error and self.catalog.get_setting("print_on_add"):
+            self.printer.print_product(self, operator=True, account_sale=False)
         return error
 
     def store_current_price(self):
@@ -378,6 +397,31 @@ class Scale:
             with self.catalog.db:
                 self.catalog.write_product(weight.plu, fields[0], EXTENDED_PRODUCT.pack(*fields))
         return error
+
+    def label_product(self):
+        data = self.catalog.read_product(self.weighing.plu)
+        if data is None:
+            return LabelProduct()
+        code, name, second, _, priorities, shelf_days, _, group, _, flags, _, expires = EXTENDED_PRODUCT.unpack(data)
+        names = tuple(
+            text.rstrip(b" \0").decode("cp1251", errors="replace")
+            for text in (name, second) if text.rstrip(b" \0")
+        )
+        manufactured = None
+        if self.catalog.get_setting("group_purpose"):
+            day, month, year = group >> 11, (group >> 7) & 15, group & 127
+            if group and valid_date(day, month, year):
+                manufactured = self.now().replace(year=2000 + year, month=month, day=day)
+            group = 0
+        expiry = None
+        if any(expires):
+            day, month, year = expires
+            expiry = self.now().replace(year=2000 + year, month=month, day=day)
+        return LabelProduct(
+            code=code, names=names or ("Товар",), group=group, shelf_days=shelf_days,
+            expires=expiry, manufactured=manufactured, format_override=priorities & 15,
+            structure_override=priorities >> 4, prefix_override=(flags >> 4) & 7,
+        )
 
     def select_product(self, plu):
         if plu == 0:

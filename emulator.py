@@ -8,12 +8,14 @@ import sqlite3
 import sys
 from threading import Thread
 
+from label_png import PngRenderer
+from printer import PRINTER_FAULTS
 from scale import Scale
 from udp import serve
 
 
 def read_console(inputs):
-    logging.info("Console: mass GRAMS [stable|unstable], key HEX, display")
+    logging.info("Console: mass GRAMS [stable|unstable], key HEX, display, printer STATE")
     with open(sys.stdin.fileno(), "rb", buffering=0, closefd=False) as console:
         for line in console:
             fields = line.lower().split()
@@ -33,10 +35,16 @@ def read_console(inputs):
                     inputs.put(("key", key))
                 elif fields == [b"display"]:
                     inputs.put(("display", None))
+                elif fields[0] == b"printer" and len(fields) == 2:
+                    fault = fields[1].decode("ascii")
+                    if fault not in PRINTER_FAULTS:
+                        raise ValueError
+                    inputs.put(("printer", fault))
                 else:
                     raise ValueError
             except ValueError:
-                logging.warning("Use: mass GRAMS [stable|unstable], key HEX, or display")
+                logging.warning("Use: mass GRAMS [stable|unstable], key HEX, display, printer STATE (%s)",
+                                ", ".join(sorted(PRINTER_FAULTS)))
 
 
 def main():
@@ -50,6 +58,8 @@ def main():
     parser.add_argument("--broadcast-address", help="IPv4 broadcast address to bind (Linux only)")
     parser.add_argument("--mass", type=int, default=0, help="Initial virtual mass in grams")
     parser.add_argument("--console", action="store_true", help="Read virtual platform and keyboard commands")
+    parser.add_argument("--labels-dir", help="Write printed labels as PNG files (requires Pillow)")
+    parser.add_argument("--label-font", help="TrueType font for PNG output")
     parser.add_argument("--verbose", action="store_true", help="Also log readiness probes and PLU details")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
@@ -62,6 +72,8 @@ def main():
         parser.error("--serial-number must be between 0 and 65535")
     if args.mass < 0:
         parser.error("--mass must be nonnegative")
+    if args.label_font and not args.labels_dir:
+        parser.error("--label-font requires --labels-dir")
     if args.broadcast_address:
         if not sys.platform.startswith("linux"):
             parser.error("--broadcast-address currently requires Linux")
@@ -70,9 +82,15 @@ def main():
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s: %(message)s")
+    renderer = None
+    if args.labels_dir:
+        try:
+            renderer = PngRenderer(args.labels_dir, args.label_font)
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
     try:
         scale = Scale(args.password, database=args.database, serial_number=args.serial_number,
-                      special_password=args.special_password)
+                      special_password=args.special_password, renderer=renderer)
         with closing(scale):
             scale.set_mass(args.mass)
             console_inputs = None

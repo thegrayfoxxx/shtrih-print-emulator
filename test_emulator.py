@@ -1,10 +1,12 @@
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
 import unittest
 
 from scale import Scale
+from barcodes import build_ean13
 from udp import UdpProtocol
 
 
@@ -290,7 +292,6 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0xE0), b"\0" + struct.pack("<IHB", 350, 1250, 1))
 
     def test_hotkeys_and_keyboard_lock(self):
-        self.assertEqual(self.key(0x0B), bytes((123,)))  # Printing is not implemented yet.
         self.assertEqual(self.command(0xB0, b"\x01"), b"\0\xff" + b"\0" * 4)
         price_shortcut = struct.pack("<BI", 0, 2350)
         self.assertEqual(self.command(0xB1, b"\x01" + price_shortcut), b"\0")
@@ -374,6 +375,110 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0x39), b"\0" + struct.pack("<hIIB", 1000, 900, 900, 0))
         self.assertEqual(self.command(0x54, b"\x01\0"), b"\0")
         self.assertEqual(struct.unpack_from("<H", self.reply(request(0x11)), 54), (0,))
+
+    def test_label_command_returns_sale_details_but_only_operator_print_records_sale(self):
+        self.scale.set_mass(1250)
+        self.assertEqual(self.command(0x87, b"\x01"), b"\0")
+        self.assertEqual(self.command(0x85, b"\x01"), b"\0")
+        self.assertEqual(self.command(0x3D, b"\x02"), b"\0")
+        self.assertEqual(self.command(0x50, b"\x01\0" + product(800)), b"\0")
+        self.assertEqual(self.special(0x37, b"\x01\0"), b"\0")
+        self.assertEqual(self.special(0x41), b"\0" + struct.pack("<IhB", 1000, 1250, 0))
+        label = self.scale.printer.last_label
+        self.assertEqual((label.kind, label.number, label.length_mm), ("product", 0, 30))
+        self.assertEqual((label.ean13, label.ean5), ("0101234012507", "01250"))
+        self.assertIn("Яблоки", label.lines)
+        self.assertEqual(self.command(0x60, b"\x01\0"), b"\0" * 11)
+        self.assertEqual(self.key(0x0B), b"\0")
+        self.assertEqual(self.command(0x60, b"\x01\0"), b"\0" + struct.pack("<IIH", 1000, 1250, 1))
+        status = self.reply(request(0x11))
+        self.assertEqual(struct.unpack_from("<H", status, 19), (2,))
+        self.assertEqual(struct.unpack_from("<H", status, 54), (0,))
+
+    def test_printer_faults_feed_and_partial_print(self):
+        self.scale.set_mass(1000)
+        self.assertEqual(self.command(0x33, struct.pack("<I", 200)), b"\0")
+        for fault, code in (("paper-out", 1), ("not-positioned", 2), ("head-open", 3),
+                            ("overheat", 5), ("overheat-during", 6)):
+            self.scale.printer.set_fault(fault)
+            self.assertEqual(self.special(0x41), bytes((code,)))
+            self.assertIsNone(self.scale.printer.last_label)
+        self.scale.printer.set_fault("not-positioned")
+        self.assertEqual(self.command(0x40), b"\0")
+        self.assertEqual(self.command(0x4A), b"\0\x05")
+        self.assertEqual(self.command(0x7D, b"\x01"), b"\0")
+        self.scale.printer.set_fault("incomplete")
+        self.assertEqual(self.special(0x41), b"\x09" + struct.pack("<IhB", 200, 1000, 0))
+        self.assertEqual(self.command(0x4A), b"\0\x07")
+        self.assertEqual(self.special(0x41), bytes((4,)))
+        self.scale.printer.set_fault("remove")
+        self.scale.printer.set_fault("ready")
+        self.assertEqual(self.command(0x44), b"\0")
+        self.assertEqual(self.scale.printer.last_label.kind, "test")
+
+    def test_synchronized_print_replay_does_not_consume_a_second_label(self):
+        self.scale.set_mass(1000)
+        self.assertEqual(self.command(0x33, struct.pack("<I", 800)), b"\0")
+        command = b"\x03\x05\x410000"
+        expected = b"\x03\x09\x41\0" + struct.pack("<IhB", 800, 1000, 0)
+        self.assertEqual(self.reply(command), expected)
+        self.time += 1
+        self.assertEqual(self.reply(b"\x05"), expected)
+        self.assertIsNone(self.reply(b"\x06"))
+        self.assertEqual(self.scale.printer.last_label.number, 0)
+        self.assertEqual(struct.unpack_from("<H", self.reply(request(0x11)), 19), (1,))
+
+    def test_printer_formats_and_sales_report(self):
+        self.scale.now = lambda: datetime(2026, 3, 1, 10, 34)
+        self.scale.set_mass(1000)
+        fields = bytearray(extended_product(800))
+        fields[63] = 0x72  # Override device structure with 7 and use 58x40.
+        fields[64:66] = struct.pack("<H", 5)
+        fields[72] = 0x30  # Override prefix type with fixed weighted/piece prefixes.
+        self.assertEqual(self.command(0x77, b"\0\x17"), b"\0")
+        self.assertEqual(self.command(0x75, b"\0"), b"\0")
+        self.assertEqual(self.command(0x70), b"\0\0")
+        self.assertEqual(self.command(0x3D, b"\x01"), b"\0")
+        self.assertEqual(self.command(0x57, b"\x01\0" + fields), b"\0")
+        self.assertEqual(self.special(0x37, b"\x01\0"), b"\0")
+        self.assertEqual(self.special(0x41)[0], 0)
+        label = self.scale.printer.last_label
+        self.assertEqual((label.length_mm, label.ean5), (40, "06526"))
+        self.assertTrue(label.ean13.startswith("23"))
+        self.assertEqual(self.command(0x42), bytes((146,)))
+        self.assertEqual(self.command(0xE1), b"\0")
+        self.assertEqual(self.command(0x42), b"\0")
+        self.assertEqual(self.scale.printer.last_label.kind, "total")
+        self.assertEqual(self.command(0xE0), bytes(8))
+        self.assertEqual(self.command(0x45, b"\x01\0"), b"\0")
+        self.assertEqual(self.scale.printer.last_label.kind, "report")
+
+    def test_ean13_structure_checks_item_digit_and_field_width(self):
+        self.assertEqual(build_ean13(1, prefix=1, item=34, cost=1250, amount=0, enterprise=0), "0100034712501")
+        self.assertEqual(build_ean13(10, prefix=1, item=34, cost=0, amount=0, enterprise=12345), "0010012345341")
+        with self.assertRaises(ValueError):
+            build_ean13(6, prefix=1, item=34, cost=0, amount=10000, enterprise=0)
+
+    def test_auto_print_rearms_after_unloading_and_add_prints_without_double_accounting(self):
+        self.assertEqual(self.command(0x87, b"\x01"), b"\0")
+        self.assertEqual(self.command(0x27, b"\x02"), b"\0")
+        self.assertEqual(self.command(0x28, struct.pack("<H", 800)), b"\0")
+        self.assertEqual(self.command(0x33, struct.pack("<I", 800)), b"\0")
+        self.scale.set_mass(750)
+        self.assertIsNone(self.scale.printer.last_label)
+        self.scale.set_mass(950, False)
+        self.assertIsNone(self.scale.printer.last_label)
+        self.scale.set_mass(1000)
+        self.assertEqual(self.scale.printer.last_label.number, 0)
+        self.scale.set_mass(1100)
+        self.assertEqual(self.scale.printer.last_label.number, 0)
+        self.scale.set_mass(0)
+        self.scale.set_mass(1250)
+        self.assertEqual(self.scale.printer.last_label.number, 1)
+        self.assertEqual(self.command(0x79, b"\x01"), b"\0")
+        self.assertEqual(self.key(0x15), b"\0")
+        self.assertEqual(self.scale.printer.last_label.number, 2)
+        self.assertEqual(self.command(0x61), b"\0" + struct.pack("<III", 2800, 0, 0))
 
 
 if __name__ == "__main__":

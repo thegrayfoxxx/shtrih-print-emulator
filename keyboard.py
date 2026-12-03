@@ -90,6 +90,8 @@ class Keyboard:
         if self.programming_shortcut:
             return self.program_shortcut(code, scale)
         if self.total_mode:
+            if code == 0x0B:
+                return scale.printer.print_total(scale)
             if code in (0x02, 0x05, 0x10):
                 if code == 0x02:
                     scale.summator.clear()
@@ -132,6 +134,10 @@ class Keyboard:
             return 0
         if code in (0x10, 0x14, 0x15):
             return self.summator_key(code, scale)
+        if code == 0x08:
+            return scale.printer.feed()
+        if code == 0x0B:
+            return scale.printer.print_product(scale, operator=True)[0]
         if code == 0x16:
             if not scale.catalog.get_setting("functional_keys", 0x18) & 0x08:
                 return 123
@@ -207,9 +213,12 @@ class Keyboard:
         plu = scale.catalog.find_product(value) if lookup else value
         if plu is None:
             return 156
+        changed = scale.weighing.plu != plu
         error = scale.select_product(plu)
         if not error:
             self.clear_input()
+            if changed:
+                scale.printer.on_operator_selection(scale)
         return error
 
     def activate_shortcut(self, function, value, scale):
@@ -227,6 +236,9 @@ class Keyboard:
             return 0
         if function == 0x29:
             return scale.set_display_setting(0x29, value)[0]
+        printer_commands = {0x27, 0x47, 0x49, 0x71, 0x79, 0x7B, 0x7D, 0x85, 0x8B}
+        if function in printer_commands:
+            return scale.printer.execute(function, scale, bytes((value,)))[0]
         return 0 if function == 0xFF else 123
 
     def summator_key(self, code, scale):
