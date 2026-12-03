@@ -6,6 +6,10 @@ import struct
 from time import monotonic
 
 from catalog import Catalog, LAYOUTS
+from weighing import (
+    MAX_GRAMS, MAX_PRICE, MAX_TARE_GRAMS, SPECIAL_PASSWORD_COMMANDS, SUMMATOR_REQUEST_SIZES,
+    WEIGHING_REQUEST_SIZES, Summator, Weighing, round_ratio,
+)
 
 
 DEVICE_NAME = "ШТРИХ-ПРИНТ".encode("cp1251")
@@ -16,8 +20,9 @@ FAST_LOAD_MODE = 1 << 14
 CLEAR_DURATION = 0.05
 UNAVAILABLE_DURING_FAST_LOAD = {
     0x09, 0x0A, 0x13, 0x18, 0x19, 0x1A, 0x5A, 0x5B, 0x8C, 0x8D, 0xD0, 0xD1, 0xD2,
-    0xD3, 0xD4, 0xD5,
+    0xD3, 0xD4, 0xD5, 0x2B, 0x2C, 0x2F, *WEIGHING_REQUEST_SIZES, *SUMMATOR_REQUEST_SIZES,
 }
+BLOCKED_WHILE_PREPACKING = {0x33, 0x35, 0x37}
 
 REQUEST_SIZES = {
     0x09: 6,  # Lock/unlock keyboard
@@ -30,6 +35,13 @@ REQUEST_SIZES = {
     0x18: 5,  # Clear products and messages
     0x19: 5,  # Clear sales totals
     0x1A: 5,  # Serial number
+    0x20: 6,  # Decimal point
+    0x29: 6,  # Prepacking
+    0x2B: 9,  # Currency exchange rate
+    0x2C: 5,  # Read PLU access setting
+    0x2F: 6,  # Write PLU access setting
+    **WEIGHING_REQUEST_SIZES,
+    **SUMMATOR_REQUEST_SIZES,
     0x50: 84,  # Write basic PLU
     0x51: 7,  # Read basic PLU
     0x52: 58,  # Write message line
@@ -49,18 +61,6 @@ REQUEST_SIZES = {
     0xD4: 6,  # Write number of product name lines
     0xD5: 6,  # Set catalog layout
 }
-
-
-def scale_status(capacity, mode, submode, keyboard, now):
-    products, messages, lines = capacity
-    return (
-        struct.pack("<2sH3BHH", b"45", 0, 20, 11, 17, products, messages)
-        + struct.pack("<4BHH2B", lines, 15, 4, 1, 0, mode, submode, keyboard)
-        + bytes((now.day, now.month, now.year % 100, now.hour, now.minute, now.second))
-        + struct.pack("<7BH2B", 0, 1, 0, 2, 0, 1, 1, 0, 0b101, 0b10110)
-        + struct.pack("<hhIIHBB", 0, 0, 0, 0, 0, 0, 0)
-        + struct.pack("<IIIH4B", 100, 0, 0, 0, 0, 0, 0, 1)
-    )
 
 
 def to_extended(data):
@@ -99,8 +99,9 @@ def valid_date(day, month, year):
 
 class Scale:
     def __init__(self, password="0030", *, database=":memory:", serial_number=1,
-                 clock=monotonic, now=datetime.now):
+                 special_password="0000", clock=monotonic, now=datetime.now):
         self.password = password.encode("ascii")
+        self.special_password = special_password.encode("ascii")
         self.serial_number = serial_number
         self.catalog = Catalog(database)
         self.failed_attempts = 0
@@ -113,9 +114,34 @@ class Scale:
         self.broadcast_enabled = False
         self.broadcast_received = 0
         self.broadcast_success = 0
+        self.weighing = Weighing()
+        self.summator = Summator()
 
     def close(self):
         self.catalog.close()
+
+    def status(self, mode, submode):
+        products, messages, lines = self.catalog.capacity
+        keyboard = 1 << 3 if self.keyboard_locked else 0
+        point = self.catalog.get_setting("point", 2)
+        prepack = self.catalog.get_setting("prepack")
+        exchange_rate = self.catalog.get_setting("exchange_rate", 100)
+        weight = self.weighing
+        _, cost = weight.cost()
+        equivalent = 0
+        if weight.currency_enabled and exchange_rate:
+            equivalent = round_ratio(cost * 10 ** point, exchange_rate)
+        now = self.now()
+        return (
+            struct.pack("<2sH3BHH", b"45", 0, 20, 11, 17, products, messages)
+            + struct.pack("<4BHH2B", lines, MAX_GRAMS // 1000, 4, 1, 0, mode, submode, keyboard)
+            + bytes((now.day, now.month, now.year % 100, now.hour, now.minute, now.second))
+            + struct.pack("<7BH2B", 0, 1, 0, point, prepack, 1, 1, 0, 0b101, weight.flags)
+            + struct.pack("<hhIIHBB", weight.amount, weight.tare, weight.price, cost, weight.plu,
+                          weight.piece, weight.currency_enabled)
+            + struct.pack("<II", exchange_rate, equivalent)
+            + self.summator.encode() + b"\0\0\x01"
+        )
 
     def execute(self, command, request, *, broadcast=False):
         if command in BATCH_RECORDS:
@@ -144,15 +170,17 @@ class Scale:
         if command == 0xFC:
             return 0, bytes((1, 1, 1, 6, 0, 0)) + DEVICE_NAME
         if command == 0x11:
-            keyboard = 1 << 3 if self.keyboard_locked else 0
-            return 0, scale_status(self.catalog.capacity, mode, submode, keyboard, self.now())
+            if not self.fast_load:
+                self.weighing.update_input()
+            return 0, self.status(mode, submode)
         if command == 0x13:
             return 0, b""
 
         if not broadcast:
             if self.failed_attempts >= 5:
                 return 170, b""
-            if request[1:5] != self.password:
+            password = self.special_password if command in SPECIAL_PASSWORD_COMMANDS else self.password
+            if request[1:5] != password:
                 self.failed_attempts += 1
                 return 122, b""
             self.failed_attempts = 0
@@ -177,12 +205,28 @@ class Scale:
             if command == 0x18:
                 with self.catalog.db:
                     self.catalog.clear()
+                self.weighing.reset_product()
             # There are no sales writers yet, so clearing totals only changes the submode.
             self.clear_until = self.clock() + CLEAR_DURATION
             self.clear_submode = 1 if command == 0x18 else 2
             return 0, b""
         if command == 0x1A:
             return 0, struct.pack("<H", self.serial_number)
+        if command == 0x2C:
+            return 0, bytes((self.catalog.get_setting("plu_access"),))
+        if command in (0x20, 0x29, 0x2B, 0x2F):
+            return self.set_display_setting(command, int.from_bytes(request[5:], "little"))
+        if command in WEIGHING_REQUEST_SIZES:
+            if (command in BLOCKED_WHILE_PREPACKING and self.summator.count
+                    and self.catalog.get_setting("prepack")):
+                return 145, b""
+            self.weighing.update_input()
+            if command == 0x37:
+                return self.select_product(int.from_bytes(request[5:], "little")), b""
+            return self.weighing.execute(command, request[5:])
+        if command in SUMMATOR_REQUEST_SIZES:
+            self.weighing.update_input()
+            return self.summator.execute(command, self.weighing, prepack=self.catalog.get_setting("prepack"))
         max_plu, max_messages, message_lines = self.catalog.capacity
         if command == 0xD0:
             return 0, struct.pack("<H", max_plu)
@@ -243,10 +287,53 @@ class Scale:
                 self.catalog.clear_product(plu)
             return 0, b""
 
+        return self.read_product(plu, basic=command == 0x51)
+
+    def read_product(self, plu, *, basic=False):
         product = self.catalog.read_product(plu)
         if product is None:
             return (139 if self.catalog.get_setting("products_cleared") else 140), b""
-        return 0, to_basic(product) if command == 0x51 else product
+        return 0, to_basic(product) if basic else product
+
+    def select_product(self, plu):
+        if plu == 0:
+            self.weighing.reset_product()
+            return 0
+        if plu > self.catalog.capacity[0]:
+            return 128
+        if plu == self.weighing.plu:
+            return 0
+        if self.weighing.plu:
+            return 141
+        error, data = self.read_product(plu)
+        if error:
+            return error
+        _, _, _, price, _, _, tare, _, _, flags, _, _ = EXTENDED_PRODUCT.unpack(data)
+        self.weighing.select_product(plu, int.from_bytes(price, "little"), tare, bool(flags & 0x80))
+        return 0
+
+    def set_display_setting(self, command, value):
+        if command == 0x20:
+            if value not in (0, 2):
+                return 124, b""
+            name = "point"
+        elif command == 0x2B:
+            if value > MAX_PRICE:
+                return 124, b""
+            name = "exchange_rate"
+        elif command == 0x29:
+            if value > 1:
+                return 124, b""
+            name = "prepack"
+            if self.summator.count and value != self.catalog.get_setting(name):
+                return 145, b""
+        else:
+            if value > 1:
+                return 124, b""
+            name = "plu_access"
+        with self.catalog.db:
+            self.catalog.set_setting(name, value)
+        return 0, b""
 
     def message_error(self, number, line):
         _, max_messages, lines = self.catalog.capacity
@@ -280,7 +367,7 @@ class Scale:
             return 128
         if basic:
             fields = BASIC_PRODUCT.unpack(data)
-            if fields[3] > 999999:
+            if fields[3] > MAX_PRICE:
                 return 131
             if fields[8] > 2:
                 return 136
@@ -294,9 +381,9 @@ class Scale:
         production_day, production_month, production_year = group >> 11, (group >> 7) & 15, group & 127
         invalid_fields = (
             (not 1 <= code <= 999999, 130),
-            (price_cents > 999999, 131),
+            (price_cents > MAX_PRICE, 131),
             (shelf_life > 9999, 132),
-            (tare > 7500, 133),
+            (tare > MAX_TARE_GRAMS, 133),
             (not group_is_date and group > 9999, 134),
             (message > max_messages, 135),
             (not valid_date(*expiry), 142),

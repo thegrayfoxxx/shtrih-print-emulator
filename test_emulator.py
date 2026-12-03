@@ -52,6 +52,9 @@ class ScaleTests(unittest.TestCase):
     def command(self, code, payload=b""):
         return self.reply(request(code, b"0030" + payload))[3:]
 
+    def special(self, code, payload=b""):
+        return self.reply(request(code, b"0000" + payload))[3:]
+
     def test_identification_and_status(self):
         self.assertEqual(self.reply(b"\x05"), b"\x06")
         identity = self.reply(bytes.fromhex("0201fc"))
@@ -206,6 +209,82 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0x0B), b"\0\x02\0\x01\0")
         self.assertEqual(self.command(0x51, b"\x01\0"), b"\0" + product(199))
         self.assertEqual(self.command(0x51, b"\x02\0"), bytes((140,)))
+
+    def test_virtual_weight_zero_tare_and_rounding(self):
+        self.assertEqual(self.command(0x30), bytes((122,)))
+        self.scale.weighing.inputs.put((50, True))
+        self.assertEqual(self.special(0x30), b"\0")
+        self.scale.weighing.inputs.put((250, True))
+        self.assertEqual(self.special(0x31), b"\0")
+        self.assertEqual(self.special(0x32, struct.pack("<h", -1)), bytes((151,)))
+        self.scale.weighing.inputs.put((1374, True))
+        self.assertEqual(self.command(0x33, struct.pack("<I", 199)), b"\0")
+        self.assertEqual(self.command(0x38), b"\0" + struct.pack("<h", 1125))
+        self.assertEqual(self.command(0x39), b"\0" + struct.pack("<hIIB", 1125, 199, 224, 0))
+        self.assertEqual(self.command(0x3A), b"\0" + struct.pack("<BhhB", 0x1D, 1125, 200, 0))
+        status = self.reply(request(0x11))
+        self.assertEqual(status[41], 0x1D)
+        self.assertEqual(struct.unpack_from("<hhIIHBB", status, 42), (1125, 200, 199, 224, 0, 0, 0))
+        self.assertEqual(self.command(0x56, b"\x01"), b"\0")
+        self.scale.weighing.inputs.put((1500, True))
+        self.assertEqual(struct.unpack_from("<h", self.reply(request(0x11)), 42), (1125,))
+        self.assertEqual(self.command(0x56, b"\0"), b"\0")
+        self.assertEqual(self.command(0x38), b"\0" + struct.pack("<h", 1250))
+
+    def test_unstable_weight_and_overflow_return_display_data(self):
+        self.assertEqual(self.command(0x33, struct.pack("<I", 999999)), b"\0")
+        self.scale.weighing.inputs.put((1500, False))
+        self.assertEqual(self.command(0x38), bytes((152,)))
+        self.assertEqual(self.command(0x39), bytes((152,)) + struct.pack("<hIIB", 1500, 999999, 0, 0))
+        self.scale.weighing.inputs.put((1500, True))
+        self.assertEqual(self.command(0x39), bytes((153,)) + struct.pack("<hIIB", 1500, 999999, 0, 0))
+        self.scale.weighing.inputs.put((16000, True))
+        state = self.command(0x3A)
+        self.assertTrue(state[1] & 0x40)
+        self.assertFalse(state[1] & 1)
+        self.assertEqual(self.special(0x30), bytes((150,)))
+
+    def test_piece_plu_selection_and_currency_equivalent(self):
+        fields = bytearray(extended_product(250))
+        fields[72] = 0x80
+        self.assertEqual(self.command(0x57, b"\x01\0" + fields), b"\0")
+        self.assertEqual(self.command(0x57, b"\x02\0" + fields), b"\0")
+        self.assertEqual(self.special(0x37, b"\x01\0"), b"\0")
+        self.assertEqual(self.special(0x37, b"\x02\0"), bytes((141,)))
+        self.assertEqual(self.command(0x38), bytes((123,)))
+        self.assertEqual(self.command(0x34, b"\x03"), b"\0")
+        self.assertEqual(self.command(0x39), b"\0" + struct.pack("<hIIB", 3, 250, 750, 1))
+        self.assertEqual(self.command(0x2B, struct.pack("<I", 200)), b"\0")
+        self.assertEqual(self.command(0x36, b"\x01"), b"\0")
+        status = self.reply(request(0x11))
+        self.assertEqual(struct.unpack_from("<hhIIHBB", status, 42), (3, 0, 250, 750, 1, 1, 1))
+        self.assertEqual(struct.unpack_from("<II", status, 58), (200, 375))
+        self.assertEqual(self.special(0x37, b"\0\0"), b"\0")
+        self.assertEqual(self.command(0x34, b"\x03"), bytes((123,)))
+        self.assertEqual(self.command(0x58, b"\x01\0"), b"\0" + fields)
+
+    def test_summator_undo_prepack_and_sync_replay(self):
+        self.scale.weighing.inputs.put((1250, True))
+        self.assertEqual(self.command(0x33, struct.pack("<I", 280)), b"\0")
+        self.assertEqual(self.command(0xE1), b"\0")
+        self.assertEqual(self.command(0xE0), b"\0" + struct.pack("<IHB", 350, 0, 1))
+        self.assertEqual(self.command(0xE3), b"\0")
+        self.assertEqual(self.command(0x29, b"\x01"), b"\0")
+        self.assertEqual(self.command(0xE1), b"\0")
+        self.scale.weighing.inputs.put((500, True))
+        sync_add = b"\x03\x05\xe10030"
+        response = b"\x03\x02\xe1\0"
+        self.assertEqual(self.reply(sync_add), response)
+        self.time += 1
+        self.assertEqual(self.reply(b"\x05"), response)
+        self.assertIsNone(self.reply(b"\x06"))
+        subtotal = struct.pack("<IHB", 490, 1750, 2)
+        self.assertEqual(self.command(0xE0), b"\0" + subtotal)
+        self.assertEqual(self.reply(request(0x11))[66:73], subtotal)
+        self.assertEqual(self.command(0x33, struct.pack("<I", 400)), bytes((145,)))
+        self.assertEqual(self.command(0xE2), b"\0")
+        self.assertEqual(self.command(0xE2), bytes((148,)))
+        self.assertEqual(self.command(0xE0), b"\0" + struct.pack("<IHB", 350, 1250, 1))
 
 
 if __name__ == "__main__":

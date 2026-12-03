@@ -5,9 +5,31 @@ from contextlib import closing
 import logging
 import sqlite3
 import sys
+from threading import Thread
 
 from scale import Scale
 from udp import serve
+
+
+def read_console(inputs):
+    logging.info("Console: mass GRAMS [stable|unstable]")
+    with open(sys.stdin.fileno(), "rb", buffering=0, closefd=False) as console:
+        for line in console:
+            fields = line.lower().split()
+            if not fields:
+                continue
+            try:
+                if fields[0] != b"mass" or len(fields) not in (2, 3):
+                    raise ValueError
+                grams = int(fields[1])
+                stability = fields[2] if len(fields) == 3 else b"stable"
+                if grams < 0 or stability not in (b"stable", b"unstable"):
+                    raise ValueError
+            except ValueError:
+                logging.warning("Use: mass GRAMS [stable|unstable], with nonnegative grams")
+                continue
+            inputs.put((grams, stability == b"stable"))
+            logging.info("Virtual mass: %d g (%s)", grams, stability.decode("ascii"))
 
 
 def main():
@@ -15,17 +37,24 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="IPv4 address to bind")
     parser.add_argument("--port", type=int, default=1111, help="UDP port to bind")
     parser.add_argument("--password", default="0030", help="Four-digit emulator password")
+    parser.add_argument("--special-password", default="0000", help="Four ASCII characters for weighing controls")
     parser.add_argument("--serial-number", type=int, default=1, help="Virtual scale serial number")
     parser.add_argument("--database", default=":memory:", help="SQLite catalog file (default: in memory)")
     parser.add_argument("--broadcast-address", help="IPv4 broadcast address to bind (Linux only)")
+    parser.add_argument("--mass", type=int, default=0, help="Initial virtual mass in grams")
+    parser.add_argument("--console", action="store_true", help="Read virtual mass commands from stdin")
     parser.add_argument("--verbose", action="store_true", help="Also log readiness probes and PLU details")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     if len(args.password) != 4 or not args.password.isascii() or not args.password.isdecimal():
         parser.error("--password must consist of four ASCII digits")
+    if len(args.special_password) != 4 or not args.special_password.isascii():
+        parser.error("--special-password must consist of four ASCII characters")
     if not 0 <= args.serial_number <= 65535:
         parser.error("--serial-number must be between 0 and 65535")
+    if args.mass < 0:
+        parser.error("--mass must be nonnegative")
     if args.broadcast_address:
         if not sys.platform.startswith("linux"):
             parser.error("--broadcast-address currently requires Linux")
@@ -35,7 +64,12 @@ def main():
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s: %(message)s")
     try:
-        with closing(Scale(args.password, database=args.database, serial_number=args.serial_number)) as scale:
+        scale = Scale(args.password, database=args.database, serial_number=args.serial_number,
+                      special_password=args.special_password)
+        with closing(scale):
+            scale.weighing.inputs.put((args.mass, True))
+            if args.console:
+                Thread(target=read_console, args=(scale.weighing.inputs,), daemon=True).start()
             serve(args.host, args.port, scale, broadcast_address=args.broadcast_address)
     except KeyboardInterrupt:
         logging.info("Emulator stopped")
