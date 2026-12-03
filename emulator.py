@@ -1,4 +1,4 @@
-"""ШТРИХ-ПРИНТ 4.5 UDP emulator for the vendor's driver test utility."""
+"""ШТРИХ-ПРИНТ 4.5 UDP and RS-232C emulator."""
 
 import argparse
 from contextlib import closing
@@ -10,8 +10,11 @@ from threading import Thread
 
 from label_png import PngRenderer
 from printer import PRINTER_FAULTS
+from profiles import PROFILES
 from scale import Scale
+from serial_transport import open_port, serve_serial
 from udp import serve
+from wire import BAUD_RATES
 
 
 def read_console(inputs):
@@ -51,9 +54,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1", help="IPv4 address to bind")
     parser.add_argument("--port", type=int, default=1111, help="UDP port to bind")
+    serial_ports = parser.add_mutually_exclusive_group()
+    serial_ports.add_argument("--serial-port", help="Use this COM port or TTY instead of UDP (requires pyserial)")
+    serial_ports.add_argument("--scanner-port", help="Separate COM port or TTY for a scanner in UDP mode")
+    parser.add_argument("--scanner-baud", type=int, choices=BAUD_RATES, default=9600)
+    parser.add_argument("--scanner-stop-bits", type=int, choices=(1, 2), default=1)
     parser.add_argument("--password", default="0030", help="Four-digit emulator password")
     parser.add_argument("--special-password", default="0000", help="Four ASCII characters for protected commands")
     parser.add_argument("--serial-number", type=int, default=1, help="Virtual scale serial number")
+    parser.add_argument("--model", choices=PROFILES, default="standard", help="Scale construction")
+    parser.add_argument("--pack-max-kg", type=int, choices=(3, 6, 15, 30, 60, 150, 300),
+                        help="Capacity of the platform attached to --model pack110")
     parser.add_argument("--database", default=":memory:", help="SQLite catalog file (default: in memory)")
     parser.add_argument("--broadcast-address", help="IPv4 broadcast address to bind (Linux only)")
     parser.add_argument("--mass", type=int, default=0, help="Initial virtual mass in grams")
@@ -72,9 +83,13 @@ def main():
         parser.error("--serial-number must be between 0 and 65535")
     if args.mass < 0:
         parser.error("--mass must be nonnegative")
+    if args.pack_max_kg is not None and args.model != "pack110":
+        parser.error("--pack-max-kg requires --model pack110")
     if args.label_font and not args.labels_dir:
         parser.error("--label-font requires --labels-dir")
     if args.broadcast_address:
+        if args.serial_port:
+            parser.error("--broadcast-address cannot be used with --serial-port")
         if not sys.platform.startswith("linux"):
             parser.error("--broadcast-address currently requires Linux")
         if args.host in ("", "0.0.0.0", args.broadcast_address):
@@ -90,19 +105,30 @@ def main():
             parser.error(str(error))
     try:
         scale = Scale(args.password, database=args.database, serial_number=args.serial_number,
-                      special_password=args.special_password, renderer=renderer)
+                      special_password=args.special_password, renderer=renderer, model=args.model,
+                      pack_max_kg=args.pack_max_kg)
         with closing(scale):
             scale.set_mass(args.mass)
             console_inputs = None
             if args.console:
                 console_inputs = SimpleQueue()
                 Thread(target=read_console, args=(console_inputs,), daemon=True).start()
-            serve(args.host, args.port, scale, broadcast_address=args.broadcast_address,
-                  console_inputs=console_inputs)
+            if args.serial_port:
+                serve_serial(args.serial_port, scale, console_inputs=console_inputs)
+            elif args.scanner_port:
+                with open_port(args.scanner_port, args.scanner_baud, stop_bits=args.scanner_stop_bits) as scanner:
+                    logging.info("Barcode scanner listening on %s at %d baud", args.scanner_port, args.scanner_baud)
+                    serve(args.host, args.port, scale, broadcast_address=args.broadcast_address,
+                          console_inputs=console_inputs, scanner_port=scanner)
+            else:
+                serve(args.host, args.port, scale, broadcast_address=args.broadcast_address,
+                      console_inputs=console_inputs)
     except KeyboardInterrupt:
         logging.info("Emulator stopped")
     except OSError as error:
-        parser.exit(1, f"UDP error: {error}\n")
+        parser.exit(1, f"Transport error: {error}\n")
+    except ValueError as error:
+        parser.exit(1, f"{error}\n")
     except sqlite3.Error as error:
         parser.exit(1, f"Catalog error: {error}\n")
 

@@ -155,3 +155,11 @@ class Catalog:
 
     def clear_sales(self):
         self.db.execute("DELETE FROM sales")
+
+    def restore_settings(self):
+        # The catalog and sales tables are separate from configurable parameters.
+        with self.db:
+            self.db.execute("""
+                DELETE FROM settings WHERE name NOT IN ('layout', 'products_cleared', 'label_number')
+            """)
+            self.db.execute("DELETE FROM label_data")

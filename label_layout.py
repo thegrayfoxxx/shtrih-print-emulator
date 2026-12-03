@@ -43,7 +43,7 @@ ASSET_REQUEST_SIZES = {
     **{code: 5 + int(code in INDEXED_TEXT_LIMITS) for code in TEXT_WIDTHS},
     **{code + 1: 5 + int(code in INDEXED_TEXT_LIMITS) + width for code, width in TEXT_WIDTHS.items()},
     0xA6: 5, 0xA7: 5,
-    0xC0: 109, 0xC2: 7, 0xC3: 8, 0xC4: 6, 0xC5: 6,
+    0xC0: 109, 0xC1: 7, 0xC2: 7, 0xC3: 8, 0xC4: 6, 0xC5: 6,
 }
 
 
@@ -140,13 +140,15 @@ class LabelAssets:
             return 0, LINE_LENGTHS
         if command == 0xC0:
             return self.load_image(payload), b""
-        if command == 0xC2:
+        if command in (0xC1, 0xC2):
             number, size = payload[:2]
             if not 1 <= number <= 2:
                 return 162, b""
-            if size != 48:
+            expected_size = 7 if command == 0xC1 else 48
+            if size != expected_size:
                 return 163, b""
-            self.save(f"print-currency-{number}", payload[2:])
+            target = "screen" if command == 0xC1 else "print"
+            self.save(f"{target}-currency-{number}", payload[2:])
             return 0, b""
         number = payload[0]
         if not 1 <= number <= 4:

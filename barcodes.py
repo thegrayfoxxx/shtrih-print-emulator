@@ -43,8 +43,12 @@ def build_ean13(structure, *, prefix, item, cost, amount, enterprise, total_with
             raise ValueError(f"{symbol}={value} does not fit in {width} barcode digits")
         parts.append(f"{value:0{width}d}")
     digits = "".join(parts)
+    return digits + ean13_check_digit(digits)
+
+
+def ean13_check_digit(digits):
     check = -sum(int(digit) * (1 if index % 2 == 0 else 3) for index, digit in enumerate(digits)) % 10
-    return digits + str(check)
+    return str(check)
 
 
 def ean13_pattern(digits):

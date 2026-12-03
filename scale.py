@@ -2,30 +2,33 @@
 
 from datetime import date, datetime
 import logging
+from queue import Empty
 import struct
 from time import monotonic
 
+from barcodes import STRUCTURES, ean13_check_digit
 from catalog import Catalog, LAYOUTS
+from display import DISPLAY_REQUEST_SIZES, Display
 from keyboard import KEYBOARD_REQUEST_SIZES, Keyboard
 from printer import PRINT_REQUEST_SIZES, LabelProduct, Printer
+from profiles import PROFILES
 from weighing import (
     MAX_GRAMS, MAX_PRICE, MAX_TARE_GRAMS, SPECIAL_PASSWORD_COMMANDS, SUMMATOR_REQUEST_SIZES,
     WEIGHING_REQUEST_SIZES, Summator, Weighing, round_ratio,
 )
+from wire import BAUD_RATES
 
 
 DEVICE_NAME = "ШТРИХ-ПРИНТ".encode("cp1251")
+PACK_DEVICE_NAME = "Штрих-ПАК110".encode("cp1251")
 BASIC_PRODUCT = struct.Struct("<I28s28sIHHHHB4s")
 EXTENDED_PRODUCT = struct.Struct("<I28s28s3sBHHHHB4s3s")
 BATCH_RECORDS = {0x55: (82, 6), 0x59: (53, 8)}
 FAST_LOAD_MODE = 1 << 14
 CLEAR_DURATION = 0.05
+# Mode 15 in Appendix 6 freezes weighing and printing, but permits catalog/configuration reads.
 UNAVAILABLE_DURING_FAST_LOAD = {
-    0x09, 0x0A, 0x13, 0x18, 0x19, 0x1A, 0x5A, 0x5B, 0x8C, 0x8D, 0xD0, 0xD1, 0xD2,
-    0xD3, 0xD4, 0xD5, 0x2B, 0x2C, 0x2F, *WEIGHING_REQUEST_SIZES, *SUMMATOR_REQUEST_SIZES,
-    0x60, 0x61, 0x80, 0x81, 0x82, 0x83, 0x86, 0x87, 0x88, 0x89, 0xB0, 0xB1,
-    *(command for command in PRINT_REQUEST_SIZES
-      if command not in (0x25, 0x27, 0x4A, 0x90, 0x92, 0x94, 0x99, 0xA0, 0xA2, 0xA4, 0xA6, 0xC0, 0xC2)),
+    0x18, 0x19, 0x40, 0x41, 0x42, 0x44, 0x45, 0xB3, *WEIGHING_REQUEST_SIZES, *SUMMATOR_REQUEST_SIZES,
 }
 BLOCKED_WHILE_PREPACKING = {0x33, 0x35, 0x37}
 
@@ -37,6 +40,10 @@ REQUEST_SIZES = {
     0x11: 1,  # Scale status
     0x12: 1,  # Current mode
     0x13: 1,  # Beep
+    0x14: 8,  # Set serial exchange parameters
+    0x15: 6,  # Read serial exchange parameters
+    0x16: 9,  # Change administrator password
+    0x17: 5,  # Restore configuration
     0x18: 5,  # Clear products and messages
     0x19: 5,  # Clear sales totals
     0x1A: 5,  # Serial number
@@ -49,6 +56,7 @@ REQUEST_SIZES = {
     **SUMMATOR_REQUEST_SIZES,
     **KEYBOARD_REQUEST_SIZES,
     **PRINT_REQUEST_SIZES,
+    **DISPLAY_REQUEST_SIZES,
     0x50: 84,  # Write basic PLU
     0x51: 7,  # Read basic PLU
     0x52: 58,  # Write message line
@@ -108,10 +116,12 @@ def valid_date(day, month, year):
 
 class Scale:
     def __init__(self, password="0030", *, database=":memory:", serial_number=1,
-                 special_password="0000", clock=monotonic, now=datetime.now, renderer=None):
-        self.password = password.encode("ascii")
+                 special_password="0000", clock=monotonic, now=datetime.now, renderer=None, model="standard",
+                 pack_max_kg=None):
+        self.initial_password = password
         self.special_password = special_password.encode("ascii")
         self.serial_number = serial_number
+        self.profile = PROFILES[model]
         self.catalog = Catalog(database)
         self.failed_attempts = 0
         self.clock = clock
@@ -123,11 +133,23 @@ class Scale:
         self.broadcast_enabled = False
         self.broadcast_received = 0
         self.broadcast_success = 0
-        self.weighing = Weighing()
+        self.weighing = Weighing(pack_max_kg * 1000 if self.profile.pack_printer and pack_max_kg else MAX_GRAMS)
         self.summator = Summator()
-        self.keyboard = Keyboard()
+        self.keyboard = Keyboard(self.profile)
+        self.display = Display(self.catalog, self.clock)
         self.printer = Printer(self.catalog, renderer)
         self.pending_mass = None
+
+    @property
+    def password(self):
+        value = self.catalog.get_setting("admin_password", int(self.initial_password))
+        return f"{value:04d}".encode("ascii")
+
+    def exchange_settings(self):
+        return self.catalog.get_setting("baud_code", 2), self.catalog.get_setting("byte_timeout", 100)
+
+    def current_time(self):
+        return self.display.current_time(self.now())
 
     def close(self):
         self.catalog.close()
@@ -143,25 +165,31 @@ class Scale:
         print_mode = self.catalog.get_setting("print_mode", 1)
         print_threshold = self.catalog.get_setting("print_threshold")
         weight = self.weighing
+        maximum_kg = weight.maximum // 1000
+        division = 0 if self.profile.pack_printer else 4
+        status_amount = weight.amount if weight.amount <= 32767 else 0
         _, cost = weight.cost()
         equivalent = 0
         if weight.currency_enabled and exchange_rate:
             equivalent = round_ratio(cost * 10 ** point, exchange_rate)
-        now = self.now()
+        now = self.current_time()
+        date_format = self.catalog.get_setting("date_format")
+        time_format = self.catalog.get_setting("time_format", 1)
+        sound = self.catalog.get_setting("sound", 1)
         return (
-            struct.pack("<2sH3BHH", b"45", 0, 20, 11, 17, products, messages)
-            + struct.pack("<4BHH2B", lines, MAX_GRAMS // 1000, 4, logical_number,
+            struct.pack("<2sH3BHH", b"45", self.profile.construction, 20, 11, 17, products, messages)
+            + struct.pack("<4BHH2B", lines, maximum_kg if maximum_kg < 255 else 0, division, logical_number,
                           label_number, mode, submode, keyboard)
             + bytes((now.day, now.month, now.year % 100, now.hour, now.minute, now.second))
-            + struct.pack("<7BH2B", 0, 1, 0, point, prepack, 1, print_mode, print_threshold,
+            + struct.pack("<7BH2B", date_format, time_format, 0, point, prepack, sound, print_mode, print_threshold,
                           self.printer.flags, weight.flags)
-            + struct.pack("<hhIIHBB", weight.amount, weight.tare, weight.price, cost, weight.plu,
+            + struct.pack("<hhIIHBB", status_amount, weight.tare, weight.price, cost, weight.plu,
                           weight.piece, weight.currency_enabled)
             + struct.pack("<II", exchange_rate, equivalent)
             + self.summator.encode() + b"\0\0\x01"
         )
 
-    def execute(self, command, request, *, broadcast=False):
+    def execute(self, command, request, *, broadcast=False, serial=False):
         if command in BATCH_RECORDS:
             width, maximum = BATCH_RECORDS[command]
             if len(request) < 6:
@@ -171,7 +199,7 @@ class Scale:
                 return 121, b""
             if not 1 <= count <= maximum:
                 return 124, b""
-        elif command == 0xC2:
+        elif command in (0xC1, 0xC2):
             header_size = REQUEST_SIZES[command]
             if len(request) < header_size or len(request) != header_size + request[6]:
                 return 121, b""
@@ -180,22 +208,32 @@ class Scale:
         elif len(request) != REQUEST_SIZES[command]:
             return 121, b""
 
+        if (serial and command in (0x0A, 0x0B)) or (not serial and command in (0x14, 0x15, 0x17)):
+            return 167, b""
+        self.expire_operator_plu()
         clearing = self.clock() < self.clear_until
         submode = self.keyboard.submode(self.weighing)
+        if self.display.urgent:
+            submode |= 1 << 2
         if clearing:
             submode |= self.clear_submode
         if self.broadcast_enabled:
             submode |= 1 << 6
         mode = FAST_LOAD_MODE if self.fast_load else self.keyboard.mode
+        if not (mode or submode) and self.display.advertisement:
+            mode = 1 << 9
         if command == 0x12:
             return 0, struct.pack("<HB", mode, submode)
         if clearing or (self.fast_load and command in UNAVAILABLE_DURING_FAST_LOAD):
             return 123, b""
         if command == 0xFC:
+            if self.profile.pack_printer:
+                return 0, bytes((1, 1, 1, 4, 1, 0)) + PACK_DEVICE_NAME
             return 0, bytes((1, 1, 1, 6, 0, 0)) + DEVICE_NAME
         if command == 0x11:
             return 0, self.status(mode, submode)
         if command == 0x13:
+            logging.debug("Beeper")
             return 0, b""
 
         if not broadcast:
@@ -208,6 +246,8 @@ class Scale:
                 return 122, b""
             self.failed_attempts = 0
 
+        if self.profile.pack_printer and self.weighing.maximum >= 60000 and command in (0x38, 0x39, 0x3A, 0x41):
+            return 123, b""
         if command == 0x08:
             return self.press_key(request[5]), b""
         if command == 0x09:
@@ -226,12 +266,28 @@ class Scale:
             result = struct.pack("<HH", self.broadcast_received, self.broadcast_success)
             self.broadcast_received = self.broadcast_success = 0
             return 0, result
+        if command in (0x14, 0x15):
+            return self.serial_exchange(command, request[5:])
+        if command == 0x16:
+            new_password = request[5:]
+            if not new_password.isdigit():
+                return 124, b""
+            with self.catalog.db:
+                self.catalog.set_setting("admin_password", int(new_password))
+            return 0, b""
+        if command == 0x17:
+            self.catalog.restore_settings()
+            self.printer.assets.pending_images.clear()
+            self.keyboard = Keyboard(self.profile)
+            self.display = Display(self.catalog, self.clock)
+            self.keyboard_locked = False
+            self.set_fast_load(False)
+            return 0, b""
         if command in (0x18, 0x19):
             with self.catalog.db:
                 if command == 0x18:
                     self.catalog.clear()
-                    self.weighing.reset_product()
-                    self.keyboard.clear_input()
+                    self.reset_product()
                 else:
                     self.catalog.clear_sales()
             self.clear_until = self.clock() + CLEAR_DURATION
@@ -243,6 +299,8 @@ class Scale:
             return 0, bytes((self.catalog.get_setting("plu_access"),))
         if command in (0x20, 0x29, 0x2B, 0x2F):
             return self.set_display_setting(command, int.from_bytes(request[5:], "little"))
+        if command in DISPLAY_REQUEST_SIZES:
+            return self.display.execute(command, request[5:], self.now())
         if command in PRINT_REQUEST_SIZES:
             return self.printer.execute(command, self, request[5:])
         if command in KEYBOARD_REQUEST_SIZES:
@@ -321,8 +379,7 @@ class Scale:
             with self.catalog.db:
                 self.catalog.clear_product(plu)
             if self.weighing.plu == plu:
-                self.weighing.reset_product()
-                self.keyboard.clear_input()
+                self.reset_product()
             return 0, b""
 
         return self.read_product(plu, basic=command == 0x51)
@@ -334,10 +391,14 @@ class Scale:
         return 0, to_basic(product) if basic else product
 
     def set_mass(self, grams, stable=True):
+        self.expire_operator_plu()
         if self.fast_load:
             self.pending_mass = (grams, stable)
         else:
+            previous_mass = self.weighing.grams
             self.weighing.set_mass(grams, stable)
+            if self.weighing.grams != previous_mass:
+                self.display.activity()
             if self.clock() >= self.clear_until:
                 self.printer.consider_auto_print(self)
 
@@ -352,14 +413,41 @@ class Scale:
         return self.summator.count and self.catalog.get_setting("prepack")
 
     def press_key(self, code):
+        self.expire_operator_plu()
         if self.keyboard_locked or self.clock() < self.clear_until:
             return 123
+        self.display.activity()
+        if self.display.urgent:
+            self.display.urgent = ""
+            return 0
         if self.fast_load:
             if code != 0x05:
                 return 123
             self.set_fast_load(False)
             return 0
         return self.keyboard.press(code, self)
+
+    def serial_exchange(self, command, data):
+        if data[0] != 0:
+            return 125, b""
+        if command == 0x15:
+            return 0, bytes(self.exchange_settings())
+        _, baud_code, timeout = data
+        if baud_code >= len(BAUD_RATES):
+            return 124, b""
+        with self.catalog.db:
+            self.catalog.set_setting("baud_code", baud_code)
+            self.catalog.set_setting("byte_timeout", timeout)
+        return 0, b""
+
+    def drain_console(self, inputs):
+        if inputs is not None:
+            for _ in range(64):
+                try:
+                    action, value = inputs.get_nowait()
+                except Empty:
+                    break
+                self.console_input(action, value)
 
     def console_input(self, action, value):
         if action == "mass":
@@ -372,6 +460,11 @@ class Scale:
             self.printer.set_fault(value)
             logging.info("Printer: %s", value)
         else:
+            self.expire_operator_plu()
+            message = self.display.urgent or self.display.advertisement
+            if message:
+                logging.info("Display message: %s", message)
+                return
             weight = self.weighing
             error, cost = weight.cost()
             logging.info(
@@ -379,6 +472,11 @@ class Scale:
                 weight.plu, weight.amount, "pcs" if weight.piece else "g", weight.price, cost,
                 error, self.summator.total, self.summator.count,
             )
+            for index in (1, 2):
+                glyph = self.catalog.label_data(f"screen-currency-{index}")
+                if glyph and (index == 1 or weight.currency_enabled):
+                    rows = ["".join("#" if row & (1 << bit) else "." for bit in range(3, 8)) for row in glyph]
+                    logging.info("Display currency %d:\n%s", index, "\n".join(rows))
 
     def operator_add(self):
         weight = self.weighing
@@ -418,12 +516,12 @@ class Scale:
         if self.catalog.get_setting("group_purpose"):
             day, month, year = group >> 11, (group >> 7) & 15, group & 127
             if group and valid_date(day, month, year):
-                manufactured = self.now().replace(year=2000 + year, month=month, day=day)
+                manufactured = self.current_time().replace(year=2000 + year, month=month, day=day)
             group = 0
         expiry = None
         if any(expires):
             day, month, year = expires
-            expiry = self.now().replace(year=2000 + year, month=month, day=day)
+            expiry = self.current_time().replace(year=2000 + year, month=month, day=day)
         return LabelProduct(
             code=code, names=names or ("Товар",), group=group, shelf_days=shelf_days,
             expires=expiry, manufactured=manufactured, format_override=priorities & 15,
@@ -433,7 +531,7 @@ class Scale:
 
     def select_product(self, plu):
         if plu == 0:
-            self.weighing.reset_product()
+            self.reset_product()
             return 0
         if plu > self.catalog.capacity[0]:
             return 128
@@ -447,6 +545,36 @@ class Scale:
         _, _, _, price, _, _, tare, _, _, flags, _, _ = EXTENDED_PRODUCT.unpack(data)
         self.weighing.select_product(plu, int.from_bytes(price, "little"), tare, bool(flags & 0x80))
         return 0
+
+    def reset_product(self):
+        self.weighing.reset_product()
+        self.keyboard.clear_input()
+        self.keyboard.barcode_value = ""
+        self.display.plu_period = 0
+
+    def expire_operator_plu(self):
+        if self.display.plu_expired and not self.fast_load and not self.prepack_locked:
+            self.reset_product()
+
+    def scan_ean13(self, barcode):
+        self.expire_operator_plu()
+        if self.fast_load or self.keyboard_locked or self.clock() < self.clear_until:
+            return 123
+        if len(barcode) != 13 or not barcode.isascii() or not barcode.isdecimal():
+            return 14
+        if ean13_check_digit(barcode[:12]) != barcode[-1]:
+            return 14
+        self.display.activity()
+        if self.keyboard.barcode_entry:
+            self.keyboard.digits = barcode[:12]
+            return 0
+        if self.keyboard.mode:
+            return 123
+        structure = STRUCTURES[self.catalog.get_setting("barcode_structure", 7)]
+        if not structure:
+            return 14
+        code = int(barcode[structure.index("C"):structure.rindex("C") + 1])
+        return self.keyboard.lookup_product(code, True, self)
 
     def set_display_setting(self, command, value):
         if command == 0x20:

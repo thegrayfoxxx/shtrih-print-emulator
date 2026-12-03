@@ -2,10 +2,10 @@
 
 import struct
 
+from barcodes import ean13_check_digit
 from weighing import MAX_PRICE
 
 
-HOTKEY_COUNT = 90
 KEYBOARD_SETTINGS = {
     0x80: ("change_plu_price", 1, 1),
     0x82: ("store_plu_price", 0, 1),
@@ -31,7 +31,8 @@ PARAMETERLESS_HOTKEYS = {0x04, 0x05, 0x06, 0x07, *range(0x09, 0x10), 0xFF}
 
 
 class Keyboard:
-    def __init__(self):
+    def __init__(self, profile):
+        self.profile = profile
         self.upper = False
         self.total_mode = False
         self.quantity_mode = False
@@ -39,6 +40,9 @@ class Keyboard:
         self.digits = ""
         self.programming_shortcut = False
         self.price_pending = False
+        self.barcode_entry = False
+        self.barcode_value = ""
+        self.admin_mode = ""
 
     def clear_input(self):
         self.lookup = None
@@ -46,16 +50,27 @@ class Keyboard:
         self.digits = ""
         self.programming_shortcut = False
         self.price_pending = False
+        self.barcode_entry = False
+        self.admin_mode = ""
 
     @property
     def mode(self):
         return (int(self.programming_shortcut) | (self.total_mode << 4)
-                | (self.price_pending << 13) | ((self.lookup is not None) << 15))
+                | ((self.admin_mode == "password") << 11) | ((self.admin_mode == "system") << 12)
+                | (self.price_pending << 13) | ((self.lookup is not None or self.barcode_entry) << 15))
 
     def submode(self, weighing):
         return (self.quantity_mode and weighing.piece) << 5
 
     def configure(self, command, catalog, payload):
+        if self.profile.direct_shortcut_codes and command in (0xB2, 0xB3):
+            if command == 0xB2:
+                return 0, bytes((catalog.get_setting("c_functional_keys", 1),))
+            if payload[0] > 3:
+                return 124, b""
+            with catalog.db:
+                catalog.set_setting("c_functional_keys", payload[0])
+            return 0, b""
         if command in KEYBOARD_SETTINGS:
             name, default, _ = KEYBOARD_SETTINGS[command]
             return 0, bytes((catalog.get_setting(name, default),))
@@ -67,7 +82,7 @@ class Keyboard:
                 catalog.set_setting(name, payload[0])
             return 0, b""
         number = payload[0]
-        if not 1 <= number <= HOTKEY_COUNT:
+        if not 1 <= number <= self.profile.shortcuts:
             return 124, b""
         name = f"hotkey_{number}"
         if command == 0xB0:
@@ -82,6 +97,17 @@ class Keyboard:
 
     def press(self, code, scale):
         weight = scale.weighing
+        if self.profile.direct_shortcut_codes:
+            if code >= 245:
+                code = self.c_key(code, scale.catalog)
+                if code is None:
+                    return 123
+            elif not self.mode and 1 <= code <= self.profile.shortcuts:
+                return self.activate_number(code, scale)
+        if self.admin_mode:
+            return self.admin_key(code, scale)
+        if self.barcode_entry:
+            return self.edit_barcode(code)
         if self.price_pending:
             if code not in (0x01, 0x05):
                 return 123
@@ -100,9 +126,8 @@ class Keyboard:
             return 123
         if 0x30 <= code <= 0x39 or code == 0x19:
             return self.enter_digits("00" if code == 0x19 else chr(code), scale)
-        if 0x80 <= code < 0x80 + HOTKEY_COUNT:
-            data = scale.catalog.get_setting(f"hotkey_{code - 0x7F}", 0xFF)
-            return self.activate_shortcut(data & 0xFF, data >> 8, scale)
+        if not self.profile.direct_shortcut_codes and 0x80 <= code < 0x80 + self.profile.shortcuts:
+            return self.activate_number(code - 0x7F, scale)
         if code in (0x01, 0x0C):
             return self.confirm_product(code, scale)
         if code == 0x09:
@@ -117,8 +142,7 @@ class Keyboard:
                 return 0
             if scale.prepack_locked:
                 return 145
-            self.clear_input()
-            weight.reset_product()
+            scale.reset_product()
             return 0
         if code == 0x02:
             self.digits = ""
@@ -150,6 +174,40 @@ class Keyboard:
             return 0
         return 123
 
+    @staticmethod
+    def c_key(code, catalog):
+        functions = catalog.get_setting("c_functional_keys", 1)
+        if code == 247 and not functions & 1:
+            return None
+        if code == 248 and functions & 2:
+            return None
+        return {245: 0x01, 246: 0x08, 247: 0x13, 248: 0x12}.get(code)
+
+    def admin_key(self, code, scale):
+        if code == 0x05:
+            self.clear_input()
+            return 0
+        if self.admin_mode != "password":
+            return 123
+        if 0x30 <= code <= 0x39:
+            self.digits = (self.digits + chr(code))[-4:]
+            return 0
+        if code == 0x02:
+            self.digits = ""
+            return 0
+        if code == 0x01:
+            entered = self.digits
+            self.digits = ""
+            if not entered or entered.zfill(4).encode("ascii") != scale.password:
+                return 122
+            self.admin_mode = "system"
+            return 0
+        return 123
+
+    def activate_number(self, number, scale):
+        data = scale.catalog.get_setting(f"hotkey_{number}", 0xFF)
+        return self.activate_shortcut(data & 0xFF, data >> 8, scale)
+
     def program_shortcut(self, code, scale):
         if code == 0x05:
             self.programming_shortcut = False
@@ -157,7 +215,7 @@ class Keyboard:
         if code == 0x09:
             self.upper = not self.upper
             return 0
-        if not 0x80 <= code < 0x80 + HOTKEY_COUNT:
+        if not 0x80 <= code < 0x80 + self.profile.shortcuts:
             return 123
         weight = scale.weighing
         function, value = (1, weight.plu) if weight.plu else (0, weight.price)
@@ -183,6 +241,23 @@ class Keyboard:
             return 0
         return self.change_price(int(value), scale)
 
+    def edit_barcode(self, key):
+        if 0x30 <= key <= 0x39:
+            if len(self.digits) < 12:
+                self.digits += chr(key)
+            return 0
+        if key == 0x02:
+            self.digits = self.digits[:-1]
+            return 0
+        if key == 0x05:
+            self.clear_input()
+            return 0
+        if key != 0x01 or len(self.digits) != 12:
+            return 124
+        self.barcode_value = self.digits + ean13_check_digit(self.digits)
+        self.clear_input()
+        return 0
+
     def change_price(self, value, scale):
         if scale.prepack_locked:
             return 145
@@ -198,7 +273,9 @@ class Keyboard:
             self.clear_input()
             return 0
         if code == 0x01 and self.lookup is None:
-            return 123
+            self.clear_input()
+            self.admin_mode = "password"
+            return 0
         lookup = scale.catalog.get_setting("plu_access") if self.lookup is None else self.lookup
         if not self.digits:
             self.lookup = lookup
@@ -218,6 +295,7 @@ class Keyboard:
         if not error:
             self.clear_input()
             if changed:
+                scale.display.select_plu()
                 scale.printer.on_operator_selection(scale)
         return error
 
@@ -229,6 +307,13 @@ class Keyboard:
             return self.lookup_product(value, function == 0x02, scale)
         if function == 0x03:
             scale.weighing.currency_enabled = bool(value)
+            return 0
+        if function == 0x0C:
+            if not scale.weighing.plu:
+                return 123
+            self.clear_input()
+            self.barcode_entry = True
+            self.digits = self.barcode_value[:12]
             return 0
         if function in (0x0E, 0x0F):
             self.clear_input()

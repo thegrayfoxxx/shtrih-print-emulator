@@ -10,7 +10,7 @@ import struct
 
 from barcodes import build_ean13
 from label_layout import ASSET_REQUEST_SIZES, FORMAT_LENGTHS, Frame, LabelAssets, PositionedImage, PositionedText
-from weighing import MAX_GRAMS, MIN_GRAMS
+from weighing import MIN_GRAMS
 
 
 PREFIX_DEFAULTS = (20, 21, 29)
@@ -118,9 +118,13 @@ class Printer:
             return self.assets.execute(command, payload)
         if command in SETTINGS:
             name, default, width, _ = SETTINGS[command]
+            if command == 0x78 and scale.profile.direct_shortcut_codes:
+                name = "print_on_select"
             return 0, catalog.get_setting(name, default).to_bytes(width, "little")
         if command - 1 in SETTINGS:
             name, _, _, maximum = SETTINGS[command - 1]
+            if command == 0x79 and scale.profile.direct_shortcut_codes:
+                name = "print_on_select"
             return self.set_value(catalog, name, int.from_bytes(payload, "little"), 0, maximum)
         if command == 0x25:
             return self.set_value(catalog, "scale_number", payload[0], 1, 99)
@@ -129,7 +133,7 @@ class Printer:
         if command == 0x28:
             threshold = int.from_bytes(payload, "little")
             return self.set_value(catalog, "print_threshold", threshold,
-                                  MIN_GRAMS if threshold else 0, MAX_GRAMS)
+                                  MIN_GRAMS if threshold else 0, scale.weighing.maximum)
         if command == 0x76:
             return 0, bytes(prefix(catalog, n) for n in range(3))
         if command == 0x77:
@@ -198,9 +202,8 @@ class Printer:
         if result not in (0, 9):
             return result, b""
         if operator and catalog.get_setting("reset_after_print") and not scale.prepack_locked:
-            weight.reset_product()
-            scale.keyboard.clear_input()
-        response = struct.pack("<IhB", cost, amount, piece)
+            scale.reset_product()
+        response = b"" if operator else struct.pack("<IhB", cost, amount, piece)
         return result, response
 
     def consider_auto_print(self, scale):
@@ -278,15 +281,19 @@ class Printer:
         piece = scale.weighing.piece
         barcode_prefix = (logical_number, item.group, prefix(catalog, 2 if total else int(piece)),
                           catalog.get_setting("gs1_prefix"))[prefix_type]
-        if structure and ((structure >= 10) != (prefix_type == 3)):
-            return 106, None
-        try:
-            ean13 = build_ean13(structure, prefix=barcode_prefix, item=item.code, cost=cost,
-                                amount=amount, enterprise=catalog.get_setting("gs1_enterprise"),
-                                total_without_weight=total and not prepack)
-        except ValueError:
-            return 14, None
-        now = scale.now()
+        manual_barcode = scale.keyboard.barcode_value if scale.weighing.plu and (not total or prepack) else ""
+        if manual_barcode and (not custom or (barcode_at[1] and barcode_at[2])):
+            ean13 = manual_barcode
+        else:
+            if structure and ((structure >= 10) != (prefix_type == 3)):
+                return 106, None
+            try:
+                ean13 = build_ean13(structure, prefix=barcode_prefix, item=item.code, cost=cost,
+                                    amount=amount, enterprise=catalog.get_setting("gs1_enterprise"),
+                                    total_without_weight=total and not prepack)
+            except ValueError:
+                return 14, None
+        now = scale.current_time()
         # A supplied date of sale is the base; otherwise use manufacture or weighing time.
         expires = None
         if item.shelf_days or item.expires:
@@ -319,11 +326,13 @@ class Printer:
         if not total or prepack:
             lines.append(f"Количество: {amount}" if piece else f"Масса: {amount // 1000},{amount % 1000:03d} кг")
         if expires and fields & 0x20:
-            lines.append(f"Годен до: {expires:%d.%m.%Y}")
+            lines.append(f"Годен до: {scale.display.date_text(expires, year=4)}")
         if not total and not piece and fields & 0x10 and scale.weighing.tare:
             lines.append(f"Тара: {scale.weighing.tare} г")
-        packed_at = " ".join(part for part in (f"{now:%d.%m.%Y}" if fields & 1 else "",
-                                               f"{now:%H:%M}" if fields & 2 else "") if part)
+        packed_at = " ".join(part for part in (
+            scale.display.date_text(now, year=4) if fields & 1 else "",
+            scale.display.time_text(now) if fields & 2 else "",
+        ) if part)
         if packed_at:
             lines.append(f"Упаковано: {packed_at}")
         identifiers = " ".join(part for part in (f"Весы №{logical_number}" if fields & 8 else "",
@@ -348,9 +357,9 @@ class Printer:
         selected = weight.plu if not total or prepack else 0
         values = {
             "name": names, "shop": tuple(self.assets.text(0x94, i) for i in (1, 2)),
-            "date": (f"{now:%d.%m.%y}",) if fields & 1 else (),
-            "time": (f"{now:%H:%M:%S}",) if fields & 2 else (),
-            "expires": (f"{expires:%d.%m.%y}",) if expires and fields & 0x20 else (),
+            "date": (scale.display.date_text(now),) if fields & 1 else (),
+            "time": (scale.display.time_text(now, seconds=True),) if fields & 2 else (),
+            "expires": (scale.display.date_text(expires),) if expires and fields & 0x20 else (),
             "number": (f"{catalog.get_setting('label_number'):04d}",) if fields & 4 else (),
             "scale": (str(catalog.get_setting("scale_number", 1)),) if fields & 8 else (),
             "group": (str(item.group),) if selected else (),
@@ -369,7 +378,7 @@ class Printer:
             if not total:
                 values["price"] = (money(weight.price, point),)
         if selected:
-            values["manufactured"] = (f"{item.manufactured or now:%d.%m.%y}",)
+            values["manufactured"] = (scale.display.date_text(item.manufactured or now),)
             if item.shelf_days:
                 values["shelf_days"] = (str(item.shelf_days),)
         if not total and not weight.piece:

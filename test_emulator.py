@@ -135,7 +135,8 @@ class ScaleTests(unittest.TestCase):
         self.assertGreater(len(packet), 255)
         self.assertEqual(self.command(0x56, b"\x01"), b"\0")
         self.assertEqual(self.reply(request(0x12))[3:], b"\0\0\x40\0")
-        self.assertEqual(self.command(0x5B), bytes((123,)))
+        self.assertEqual(self.command(0x5B), b"\0\x01\0")
+        self.assertEqual(self.command(0x38), bytes((123,)))
         self.assertEqual(self.reply(packet[:-1])[3:], bytes((121,)))
         self.assertEqual(self.command(0x58, b"\x01\0"), bytes((140,)))
         self.assertEqual(self.reply(packet)[3:], b"\0\0\0")
@@ -554,6 +555,105 @@ class ScaleTests(unittest.TestCase):
                 dimensions, pixels = scale.printer.assets.images(1, "")["image1"][1:3]
                 self.assertEqual(dimensions, (2, 10))
                 self.assertEqual(pixels, b"\x55" * 100 + b"\xaa" * 60)
+
+    def test_virtual_clock_settings_drive_status_and_label_text(self):
+        self.scale.now = lambda: datetime(2026, 1, 1, 8, 0, 0)
+        self.assertEqual(self.command(0x22, bytes((29, 2, 26))), bytes((124,)))
+        self.assertEqual(self.command(0x22, bytes((29, 2, 28))), b"\0")
+        self.assertEqual(self.command(0x21, bytes((19, 45, 3))), b"\0")
+        self.assertEqual(self.command(0x23, b"\0"), b"\0")
+        self.assertEqual(self.command(0x24, b"\x01"), b"\0")
+        self.assertEqual(self.command(0x2A, b"\0"), b"\0")
+        status = self.reply(request(0x11))
+        self.assertEqual(status[25:33], bytes((29, 2, 28, 19, 45, 3, 1, 0)))
+        self.assertEqual(status[36], 0)
+        self.scale.set_mass(1000)
+        self.assertEqual(self.command(0x33, struct.pack("<I", 800)), b"\0")
+        self.assertEqual(self.special(0x41)[0], 0)
+        self.assertIn("Упаковано: 2028.02.29 07:45 PM", self.scale.printer.last_label.lines)
+
+    def test_operator_timeout_and_display_messages(self):
+        message = "Внимание".encode("cp1251").ljust(22)
+        self.assertEqual(self.command(0x97, message), b"\0")
+        self.assertEqual(self.command(0x96), b"\0" + message)
+        self.time = 300
+        self.assertEqual(self.reply(request(0x12))[3:], b"\0\0\x02\0")
+        self.assertEqual(self.command(0x98, message), b"\0")
+        self.assertEqual(self.reply(request(0x12))[3:], b"\0\0\0\x04")
+        self.assertEqual(self.key(ord("8")), b"\0")  # Dismiss, without changing price.
+        self.assertEqual(self.reply(request(0x12))[3:], b"\0\0\0\0")
+        self.assertEqual(struct.unpack_from("<I", self.reply(request(0x11)), 46), (0,))
+        self.assertEqual(self.command(0x8F, b"\x01"), b"\0")
+        self.assertEqual(self.command(0x8E), b"\0\x01")
+        self.assertEqual(self.command(0x50, b"\x01\0" + product(800)), b"\0")
+        self.assertEqual(self.special(0x37, b"\x01\0"), b"\0")
+        self.time += 6
+        self.assertEqual(self.scale.weighing.plu, 1)
+        self.assertEqual(self.special(0x37, b"\0\0"), b"\0")
+        shortcut = b"\x01" + struct.pack("<BI", 1, 1)
+        self.assertEqual(self.command(0xB1, shortcut), b"\0")
+        self.assertEqual(self.key(0x80), b"\0")
+        self.time += 3
+        self.scale.set_mass(1000)
+        self.time += 3
+        self.assertEqual(struct.unpack_from("<H", self.reply(request(0x11)), 54), (1,))
+        self.time += 2
+        self.assertEqual(struct.unpack_from("<H", self.reply(request(0x11)), 54), (0,))
+
+    def test_screen_currency_bitmap_wire_validation_and_preview(self):
+        self.assertEqual(self.command(0xC1, b"\x01\x07" + bytes(6)), bytes((121,)))
+        self.assertEqual(self.command(0xC1, b"\x03\x07" + bytes(7)), bytes((162,)))
+        self.assertEqual(self.command(0xC1, b"\x01\x01\0"), bytes((163,)))
+        self.assertEqual(self.command(0xC1, b"\x01\x07" + b"\xf8" * 7), b"\0")
+        with self.assertLogs(level="INFO") as messages:
+            self.scale.console_input("display", None)
+        self.assertIn("#####\n#####\n", messages.output[-1])
+
+    def test_scale_constructions_report_ids_and_shortcut_ranges(self):
+        for model, construction, count in (("standard", 0, 90), ("c", 1, 240), ("m", 2, 90),
+                                           ("f", 3, 36), ("pv", 4, 36)):
+            with self.subTest(model=model), closing(Scale(model=model)) as scale:
+                status = UdpProtocol(scale).reply(request(0x11), HOST)
+                self.assertEqual(struct.unpack_from("<H", status, 6)[0], construction)
+                self.assertEqual(scale.execute(0xB0, b"\xb00030" + bytes((count,))), (0, b"\xff" + bytes(4)))
+                self.assertEqual(scale.execute(0xB0, b"\xb00030" + bytes((count + 1,))), (124, b""))
+
+    def test_c_construction_uses_direct_keys_and_print_on_plu_selection(self):
+        with closing(Scale(model="c")) as scale:
+            scale.set_mass(1250)
+            self.assertEqual(scale.execute(0x50, b"\x500030\x01\0" + product(800)), (0, b""))
+            self.assertEqual(scale.execute(0xB1, b"\xb10030\xf0" + struct.pack("<BI", 1, 1)), (0, b""))
+            self.assertEqual(scale.execute(0x79, b"\x790030\x01"), (0, b""))
+            self.assertEqual(scale.execute(0x8A, b"\x8a0030"), (0, b"\x01"))
+            self.assertEqual(scale.press_key(240), 0)
+            self.assertEqual(scale.weighing.plu, 1)
+            self.assertEqual(scale.printer.last_label.kind, "product")
+            self.assertEqual(scale.execute(0xB2, b"\xb20030"), (0, b"\x01"))
+            self.assertEqual(scale.execute(0xB3, b"\xb30030\x02"), (0, b""))
+            self.assertEqual(scale.press_key(247), 123)
+            self.assertEqual(scale.press_key(248), 123)
+            self.assertEqual(scale.press_key(245), 0)
+            self.assertEqual(scale.execute(0x12, b"\x12"), (0, b"\0\x08\0"))
+            for key in b"30":
+                self.assertEqual(scale.press_key(key), 0)
+            self.assertEqual(scale.press_key(245), 0)
+            self.assertEqual(scale.execute(0x12, b"\x12"), (0, b"\0\x10\0"))
+
+    def test_pack110_identification_and_large_attached_scale_limits(self):
+        for capacity in (15, 60, 300):
+            with self.subTest(capacity=capacity), closing(Scale(model="pack110", pack_max_kg=capacity)) as scale:
+                protocol = UdpProtocol(scale)
+                identity = protocol.reply(request(0xFC), HOST)
+                self.assertEqual(identity[4:10], b"\x01\x01\x01\x04\x01\0")
+                self.assertEqual(identity[10:].decode("cp1251"), "Штрих-ПАК110")
+                scale.set_mass(capacity * 1000)
+                status = protocol.reply(request(0x11), HOST)
+                self.assertEqual(status[16:18], bytes((capacity if capacity < 255 else 0, 0)))
+                if capacity < 60:
+                    self.assertEqual(scale.execute(0x38, b"\x380030"), (0, struct.pack("<h", 15000)))
+                else:
+                    for command, password in ((0x38, b"0030"), (0x39, b"0030"), (0x3A, b"0030"), (0x41, b"0000")):
+                        self.assertEqual(scale.execute(command, bytes((command,)) + password), (123, b""))
 
 
 if __name__ == "__main__":

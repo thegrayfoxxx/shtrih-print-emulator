@@ -76,7 +76,8 @@ class Summator:
 
 
 class Weighing:
-    def __init__(self):
+    def __init__(self, maximum=MAX_GRAMS):
+        self.maximum = maximum
         self.grams = 0
         self.stable = True
         self.zero = 0
@@ -106,11 +107,11 @@ class Weighing:
 
     @property
     def overloaded(self):
-        return self.gross > MAX_GRAMS
+        return self.gross > self.maximum
 
     @property
     def net(self):
-        return max(0, min(self.gross - self.tare, MAX_GRAMS))
+        return max(0, min(self.gross - self.tare, self.maximum))
 
     @property
     def fixed(self):

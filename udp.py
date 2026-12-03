@@ -2,26 +2,24 @@
 
 from contextlib import ExitStack
 import logging
-from queue import Empty
 import select
 import socket
 import struct
 from time import monotonic
 
 from scale import BATCH_RECORDS
+from scanner import BarcodeScanner
+from wire import ACK, ENQ, NAK, STX
 
 
-STX = 0x02
 STE = 0x03
-ENQ = b"\x05"
-ACK = b"\x06"
-NAK = b"\x15"
 BUSY = 0x0B
 ACK_TIMEOUT = 1.0
 MAX_BROADCAST_DRAIN = 256
-SYNC_COMMANDS = {0x08, 0x18, 0x19, 0x30, 0x31, 0x32, 0x37, 0x40, 0x41, 0x42,
+SYNC_COMMANDS = {0x08, 0x16, 0x18, 0x19, 0x30, 0x31, 0x32, 0x37, 0x40, 0x41, 0x42,
                  0x44, 0x45, 0xE1, 0xE2, 0xE3}
-BROADCAST_COMMANDS = {0x09, 0x13, 0x50, 0x52, 0x55, 0x56, 0x57, 0x59, 0x91, 0x93, 0x95, 0xB1, 0xC0, 0xC2}
+BROADCAST_COMMANDS = {0x09, 0x13, 0x50, 0x52, 0x55, 0x56, 0x57, 0x59, 0x91, 0x93, 0x95, 0x97, 0x98,
+                      0xB1, 0xC0, 0xC1, 0xC2}
 
 
 class UdpProtocol:
@@ -97,8 +95,10 @@ class UdpProtocol:
         return NAK
 
 
-def serve(host, port, scale, *, broadcast_address=None, console_inputs=None):
+def serve(host, port, scale, *, broadcast_address=None, console_inputs=None, scanner_port=None):
     protocol = UdpProtocol(scale)
+    scanner = BarcodeScanner(scale) if scanner_port is not None else None
+    poll_interval = 0.1 if console_inputs is not None or scanner is not None else None
     with ExitStack() as stack:
         server = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         server.bind((host, port))
@@ -112,14 +112,10 @@ def serve(host, port, scale, *, broadcast_address=None, console_inputs=None):
             listeners.append(broadcast)
             logging.info("Listening for broadcast on %s:%d", broadcast_address, port)
         while True:
-            ready, _, _ = select.select(listeners, [], [], None if console_inputs is None else 0.1)
-            if console_inputs is not None:
-                for _ in range(64):
-                    try:
-                        action, value = console_inputs.get_nowait()
-                    except Empty:
-                        break
-                    scale.console_input(action, value)
+            ready, _, _ = select.select(listeners, [], [], poll_interval)
+            scale.drain_console(console_inputs)
+            if scanner is not None:
+                scanner.feed(scanner_port.read(min(scanner_port.in_waiting, 4096)))
             # Process queued broadcast commands before a unicast request for their counts.
             for listener in reversed(ready):
                 is_broadcast = listener is not server
