@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 import logging
+from queue import Empty
 import select
 import socket
 import struct
@@ -18,8 +19,8 @@ NAK = b"\x15"
 BUSY = 0x0B
 ACK_TIMEOUT = 1.0
 MAX_BROADCAST_DRAIN = 256
-SYNC_COMMANDS = {0x18, 0x19, 0x30, 0x31, 0x32, 0x37, 0xE1, 0xE2, 0xE3}
-BROADCAST_COMMANDS = {0x09, 0x13, 0x50, 0x52, 0x55, 0x56, 0x57, 0x59}
+SYNC_COMMANDS = {0x08, 0x18, 0x19, 0x30, 0x31, 0x32, 0x37, 0xE1, 0xE2, 0xE3}
+BROADCAST_COMMANDS = {0x09, 0x13, 0x50, 0x52, 0x55, 0x56, 0x57, 0x59, 0xB1}
 
 
 class UdpProtocol:
@@ -95,7 +96,7 @@ class UdpProtocol:
         return NAK
 
 
-def serve(host, port, scale, *, broadcast_address=None):
+def serve(host, port, scale, *, broadcast_address=None, console_inputs=None):
     protocol = UdpProtocol(scale)
     with ExitStack() as stack:
         server = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
@@ -110,7 +111,14 @@ def serve(host, port, scale, *, broadcast_address=None):
             listeners.append(broadcast)
             logging.info("Listening for broadcast on %s:%d", broadcast_address, port)
         while True:
-            ready, _, _ = select.select(listeners, [], [])
+            ready, _, _ = select.select(listeners, [], [], None if console_inputs is None else 0.1)
+            if console_inputs is not None:
+                for _ in range(64):
+                    try:
+                        action, value = console_inputs.get_nowait()
+                    except Empty:
+                        break
+                    scale.console_input(action, value)
             # Process queued broadcast commands before a unicast request for their counts.
             for listener in reversed(ready):
                 is_broadcast = listener is not server

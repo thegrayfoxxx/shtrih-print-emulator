@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 import logging
+from queue import SimpleQueue
 import sqlite3
 import sys
 from threading import Thread
@@ -12,24 +13,30 @@ from udp import serve
 
 
 def read_console(inputs):
-    logging.info("Console: mass GRAMS [stable|unstable]")
+    logging.info("Console: mass GRAMS [stable|unstable], key HEX, display")
     with open(sys.stdin.fileno(), "rb", buffering=0, closefd=False) as console:
         for line in console:
             fields = line.lower().split()
             if not fields:
                 continue
             try:
-                if fields[0] != b"mass" or len(fields) not in (2, 3):
-                    raise ValueError
-                grams = int(fields[1])
-                stability = fields[2] if len(fields) == 3 else b"stable"
-                if grams < 0 or stability not in (b"stable", b"unstable"):
+                if fields[0] == b"mass" and len(fields) in (2, 3):
+                    grams = int(fields[1])
+                    stability = fields[2] if len(fields) == 3 else b"stable"
+                    if grams < 0 or stability not in (b"stable", b"unstable"):
+                        raise ValueError
+                    inputs.put(("mass", (grams, stability == b"stable")))
+                elif fields[0] == b"key" and len(fields) == 2:
+                    key = int(fields[1], 16)
+                    if not 0 <= key <= 255:
+                        raise ValueError
+                    inputs.put(("key", key))
+                elif fields == [b"display"]:
+                    inputs.put(("display", None))
+                else:
                     raise ValueError
             except ValueError:
-                logging.warning("Use: mass GRAMS [stable|unstable], with nonnegative grams")
-                continue
-            inputs.put((grams, stability == b"stable"))
-            logging.info("Virtual mass: %d g (%s)", grams, stability.decode("ascii"))
+                logging.warning("Use: mass GRAMS [stable|unstable], key HEX, or display")
 
 
 def main():
@@ -37,12 +44,12 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="IPv4 address to bind")
     parser.add_argument("--port", type=int, default=1111, help="UDP port to bind")
     parser.add_argument("--password", default="0030", help="Four-digit emulator password")
-    parser.add_argument("--special-password", default="0000", help="Four ASCII characters for weighing controls")
+    parser.add_argument("--special-password", default="0000", help="Four ASCII characters for protected commands")
     parser.add_argument("--serial-number", type=int, default=1, help="Virtual scale serial number")
     parser.add_argument("--database", default=":memory:", help="SQLite catalog file (default: in memory)")
     parser.add_argument("--broadcast-address", help="IPv4 broadcast address to bind (Linux only)")
     parser.add_argument("--mass", type=int, default=0, help="Initial virtual mass in grams")
-    parser.add_argument("--console", action="store_true", help="Read virtual mass commands from stdin")
+    parser.add_argument("--console", action="store_true", help="Read virtual platform and keyboard commands")
     parser.add_argument("--verbose", action="store_true", help="Also log readiness probes and PLU details")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
@@ -67,10 +74,13 @@ def main():
         scale = Scale(args.password, database=args.database, serial_number=args.serial_number,
                       special_password=args.special_password)
         with closing(scale):
-            scale.weighing.inputs.put((args.mass, True))
+            scale.set_mass(args.mass)
+            console_inputs = None
             if args.console:
-                Thread(target=read_console, args=(scale.weighing.inputs,), daemon=True).start()
-            serve(args.host, args.port, scale, broadcast_address=args.broadcast_address)
+                console_inputs = SimpleQueue()
+                Thread(target=read_console, args=(console_inputs,), daemon=True).start()
+            serve(args.host, args.port, scale, broadcast_address=args.broadcast_address,
+                  console_inputs=console_inputs)
     except KeyboardInterrupt:
         logging.info("Emulator stopped")
     except OSError as error:

@@ -1,7 +1,6 @@
 """Virtual weighing platform and the current sale shown on the display."""
 
 import struct
-from queue import Empty, SimpleQueue
 
 
 MAX_GRAMS = 15000
@@ -78,11 +77,12 @@ class Summator:
 
 class Weighing:
     def __init__(self):
-        self.inputs = SimpleQueue()
         self.grams = 0
         self.stable = True
         self.zero = 0
         self.currency_enabled = False
+        self.tare = 0
+        self.manual_tare = False
         self.reset_product()
 
     def reset_product(self):
@@ -91,17 +91,14 @@ class Weighing:
     def select_product(self, plu, price, tare, piece):
         self.plu = plu
         self.price = price
-        self.tare = tare
+        if not self.manual_tare:
+            self.tare = tare
         self.piece = piece
         self.quantity = 1 if piece else 0
 
-    def update_input(self):
-        while True:
-            try:
-                grams, self.stable = self.inputs.get_nowait()
-            except Empty:
-                return
-            self.grams = round_ratio(grams, DIVISION_GRAMS) * DIVISION_GRAMS
+    def set_mass(self, grams, stable):
+        self.grams = round_ratio(grams, DIVISION_GRAMS) * DIVISION_GRAMS
+        self.stable = stable
 
     @property
     def gross(self):
@@ -159,15 +156,18 @@ class Weighing:
                 return 150, b""
             self.zero = self.grams
             self.tare = 0
+            self.manual_tare = False
         elif command == 0x31:
             if not self.stable or not 0 < self.gross <= MAX_TARE_GRAMS:
                 return 151, b""
             self.tare = self.gross
+            self.manual_tare = True
         elif command == 0x32:
             tare = int.from_bytes(payload, "little", signed=True)
             if not 0 <= tare <= MAX_TARE_GRAMS:
                 return 151, b""
             self.tare = tare
+            self.manual_tare = bool(tare)
         elif command == 0x33:
             price = int.from_bytes(payload, "little")
             if price > MAX_PRICE:

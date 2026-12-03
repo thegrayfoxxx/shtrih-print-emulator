@@ -1,4 +1,4 @@
-"""Persistent product and message tables for a virtual scale."""
+"""Persistent catalog, configuration and sales totals for a virtual scale."""
 
 import sqlite3
 from contextlib import closing
@@ -31,6 +31,11 @@ class Catalog:
                     number INTEGER, line INTEGER, data BLOB NOT NULL,
                     PRIMARY KEY (number, line)
                 );
+                CREATE TABLE IF NOT EXISTS sales (
+                    plu INTEGER, piece INTEGER, cost INTEGER NOT NULL,
+                    amount INTEGER NOT NULL, count INTEGER NOT NULL,
+                    PRIMARY KEY (plu, piece)
+                );
             """)
 
     def close(self):
@@ -56,6 +61,7 @@ class Catalog:
             self.db.execute("INSERT OR IGNORE INTO settings VALUES ('layout', 0)")
             occupied = self.db.execute("""
                 SELECT EXISTS (SELECT 1 FROM products) OR EXISTS (SELECT 1 FROM messages)
+                    OR EXISTS (SELECT 1 FROM sales)
             """).fetchone()[0]
             if occupied:
                 return False
@@ -107,3 +113,32 @@ class Catalog:
             "SELECT data FROM messages WHERE number = ? AND line = ?", (number, line),
         ).fetchone()
         return b" " * 50 if row is None else row[0]
+
+    def record_sale(self, plu, piece, cost, amount):
+        # A PLU has one totals row. Only sales outside the catalog use two categories.
+        piece_key = int(piece and plu == 0)
+        self.db.execute("""
+            INSERT INTO sales VALUES (?, ?, ?, ?, 1)
+            ON CONFLICT(plu, piece) DO UPDATE SET
+                cost = MIN(sales.cost + excluded.cost, 4294967295),
+                amount = MIN(sales.amount + excluded.amount, 4294967295),
+                count = MIN(sales.count + 1, 65535)
+        """, (plu, piece_key, cost, amount))
+
+    def product_totals(self, plu):
+        row = self.db.execute(
+            "SELECT cost, amount, count FROM sales WHERE plu = ? AND piece = 0", (plu,),
+        ).fetchone()
+        return (0, 0, 0) if row is None else row
+
+    def sales_totals(self):
+        return self.db.execute("""
+            SELECT
+                COALESCE(SUM(CASE WHEN plu = 0 AND piece = 0 THEN cost END), 0),
+                COALESCE(SUM(CASE WHEN plu = 0 AND piece = 1 THEN cost END), 0),
+                MIN(COALESCE(SUM(CASE WHEN plu != 0 THEN cost END), 0), 4294967295)
+            FROM sales
+        """).fetchone()
+
+    def clear_sales(self):
+        self.db.execute("DELETE FROM sales")

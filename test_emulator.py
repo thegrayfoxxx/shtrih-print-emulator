@@ -55,6 +55,9 @@ class ScaleTests(unittest.TestCase):
     def special(self, code, payload=b""):
         return self.reply(request(code, b"0000" + payload))[3:]
 
+    def key(self, code):
+        return self.special(0x08, bytes((code,)))
+
     def test_identification_and_status(self):
         self.assertEqual(self.reply(b"\x05"), b"\x06")
         identity = self.reply(bytes.fromhex("0201fc"))
@@ -212,12 +215,12 @@ class ScaleTests(unittest.TestCase):
 
     def test_virtual_weight_zero_tare_and_rounding(self):
         self.assertEqual(self.command(0x30), bytes((122,)))
-        self.scale.weighing.inputs.put((50, True))
+        self.scale.set_mass(50)
         self.assertEqual(self.special(0x30), b"\0")
-        self.scale.weighing.inputs.put((250, True))
+        self.scale.set_mass(250)
         self.assertEqual(self.special(0x31), b"\0")
         self.assertEqual(self.special(0x32, struct.pack("<h", -1)), bytes((151,)))
-        self.scale.weighing.inputs.put((1374, True))
+        self.scale.set_mass(1374)
         self.assertEqual(self.command(0x33, struct.pack("<I", 199)), b"\0")
         self.assertEqual(self.command(0x38), b"\0" + struct.pack("<h", 1125))
         self.assertEqual(self.command(0x39), b"\0" + struct.pack("<hIIB", 1125, 199, 224, 0))
@@ -226,19 +229,19 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(status[41], 0x1D)
         self.assertEqual(struct.unpack_from("<hhIIHBB", status, 42), (1125, 200, 199, 224, 0, 0, 0))
         self.assertEqual(self.command(0x56, b"\x01"), b"\0")
-        self.scale.weighing.inputs.put((1500, True))
+        self.scale.set_mass(1500)
         self.assertEqual(struct.unpack_from("<h", self.reply(request(0x11)), 42), (1125,))
         self.assertEqual(self.command(0x56, b"\0"), b"\0")
         self.assertEqual(self.command(0x38), b"\0" + struct.pack("<h", 1250))
 
     def test_unstable_weight_and_overflow_return_display_data(self):
         self.assertEqual(self.command(0x33, struct.pack("<I", 999999)), b"\0")
-        self.scale.weighing.inputs.put((1500, False))
+        self.scale.set_mass(1500, False)
         self.assertEqual(self.command(0x38), bytes((152,)))
         self.assertEqual(self.command(0x39), bytes((152,)) + struct.pack("<hIIB", 1500, 999999, 0, 0))
-        self.scale.weighing.inputs.put((1500, True))
+        self.scale.set_mass(1500)
         self.assertEqual(self.command(0x39), bytes((153,)) + struct.pack("<hIIB", 1500, 999999, 0, 0))
-        self.scale.weighing.inputs.put((16000, True))
+        self.scale.set_mass(16000)
         state = self.command(0x3A)
         self.assertTrue(state[1] & 0x40)
         self.assertFalse(state[1] & 1)
@@ -264,14 +267,14 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0x58, b"\x01\0"), b"\0" + fields)
 
     def test_summator_undo_prepack_and_sync_replay(self):
-        self.scale.weighing.inputs.put((1250, True))
+        self.scale.set_mass(1250)
         self.assertEqual(self.command(0x33, struct.pack("<I", 280)), b"\0")
         self.assertEqual(self.command(0xE1), b"\0")
         self.assertEqual(self.command(0xE0), b"\0" + struct.pack("<IHB", 350, 0, 1))
         self.assertEqual(self.command(0xE3), b"\0")
         self.assertEqual(self.command(0x29, b"\x01"), b"\0")
         self.assertEqual(self.command(0xE1), b"\0")
-        self.scale.weighing.inputs.put((500, True))
+        self.scale.set_mass(500)
         sync_add = b"\x03\x05\xe10030"
         response = b"\x03\x02\xe1\0"
         self.assertEqual(self.reply(sync_add), response)
@@ -285,6 +288,92 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0xE2), b"\0")
         self.assertEqual(self.command(0xE2), bytes((148,)))
         self.assertEqual(self.command(0xE0), b"\0" + struct.pack("<IHB", 350, 1250, 1))
+
+    def test_hotkeys_and_keyboard_lock(self):
+        self.assertEqual(self.key(0x0B), bytes((123,)))  # Printing is not implemented yet.
+        self.assertEqual(self.command(0xB0, b"\x01"), b"\0\xff" + b"\0" * 4)
+        price_shortcut = struct.pack("<BI", 0, 2350)
+        self.assertEqual(self.command(0xB1, b"\x01" + price_shortcut), b"\0")
+        self.assertEqual(self.command(0xB0, b"\x01"), b"\0" + price_shortcut)
+        self.assertEqual(self.command(0xB1, b"\x5b" + price_shortcut), bytes((124,)))
+        self.assertEqual(self.command(0x09, b"\x01"), b"\0")
+        self.assertEqual(self.key(0x80), bytes((123,)))
+        self.assertEqual(self.command(0x09, b"\0"), b"\0")
+        self.assertEqual(self.key(0x80), b"\0")
+        self.assertEqual(self.command(0x2F, b"\x01"), b"\0")
+        self.assertEqual(self.command(0x50, b"\x01\0" + product(399)), b"\0")
+        self.assertEqual(self.key(0x0C), b"\0")
+        self.assertEqual(self.reply(request(0x12))[3:], b"\0\0\x80\0")
+        for digit in b"1234":
+            self.assertEqual(self.key(digit), b"\0")
+        self.assertEqual(self.key(0x01), b"\0")
+        self.assertEqual(self.reply(request(0x12))[3:], b"\0\0\0\0")
+        self.assertEqual(struct.unpack_from("<I", self.reply(request(0x11)), 46), (399,))
+        self.assertEqual(self.command(0x81, b"\0"), b"\0")
+        self.assertEqual(self.key(ord("8")), bytes((123,)))
+        self.assertEqual(self.command(0x81, b"\x01"), b"\0")
+        self.assertEqual(self.command(0x83, b"\x01"), b"\0")
+        self.assertEqual(self.key(0x02), b"\0")
+        self.assertEqual(self.key(ord("8")), b"\0")
+        self.assertEqual(self.key(0x16), b"\0")
+        self.assertEqual(self.key(0x81), b"\0")
+        self.assertEqual(self.command(0xB0, b"\x02"), b"\0" + struct.pack("<BI", 1, 1))
+        self.assertEqual(self.key(0x09), b"\0")
+        self.assertEqual(self.key(0x16), b"\0")
+        self.assertEqual(self.command(0x51, b"\x01\0"), b"\0" + product(399))
+        self.assertEqual(self.key(0x01), b"\0")
+        self.assertEqual(self.command(0x51, b"\x01\0"), b"\0" + product(8))
+
+    def test_operator_add_records_sale_but_host_add_does_not(self):
+        self.scale.set_mass(1250)
+        self.assertEqual(self.command(0x87, b"\x01"), b"\0")
+        self.assertEqual(self.command(0x50, b"\x01\0" + product(800)), b"\0")
+        self.assertEqual(self.special(0x37, b"\x01\0"), b"\0")
+        self.assertEqual(self.command(0xE1), b"\0")
+        self.assertEqual(self.command(0x60, b"\x01\0"), b"\0" * 11)
+        self.assertEqual(self.reply(b"\x03\x06\x080000\x15"), b"\x03\x02\x08\0")
+        self.time += 1
+        self.assertEqual(self.reply(b"\x05"), b"\x03\x02\x08\0")
+        self.assertIsNone(self.reply(b"\x06"))
+        self.assertEqual(self.command(0x60, b"\x01\0"), b"\0" + struct.pack("<IIH", 1000, 1250, 1))
+        self.assertEqual(self.command(0x61), b"\0" + struct.pack("<III", 0, 0, 1000))
+        self.assertEqual(self.key(0x10), b"\0")
+        self.assertEqual(self.reply(request(0x12))[3:], b"\0\x10\0\0")
+        self.assertEqual(self.key(0x05), b"\0")
+        self.assertEqual(self.command(0xE0), b"\0" + struct.pack("<IHB", 2000, 0, 2))
+
+    def test_sales_persist_and_clear_independently_of_catalog(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "scale.sqlite"
+            with closing(Scale(database=path)) as scale:
+                scale.set_mass(1000)
+                self.assertEqual(scale.execute(0x87, b"\x870030\x01"), (0, b""))
+                self.assertEqual(scale.execute(0x33, b"\x330030" + struct.pack("<I", 800)), (0, b""))
+                self.assertEqual(scale.press_key(0x15), 0)
+                self.assertEqual(scale.execute(0x35, b"\x350030\x01"), (0, b""))
+                self.assertEqual(scale.press_key(0x15), 0)
+            with closing(Scale(database=path, clock=lambda: self.time)) as scale:
+                self.assertEqual(scale.execute(0x61, b"\x610030"), (0, struct.pack("<III", 800, 800, 0)))
+                self.assertEqual(scale.execute(0x18, b"\x180030"), (0, b""))
+                self.time += 1
+                self.assertEqual(scale.execute(0xD5, b"\xd50030\x01"), (155, b""))
+                self.assertEqual(scale.execute(0x19, b"\x190030"), (0, b""))
+                self.assertEqual(scale.execute(0x12, b"\x12"), (0, b"\0\0\x02"))
+                self.time += 1
+                self.assertEqual(scale.execute(0x61, b"\x610030"), (0, b"\0" * 12))
+                self.assertEqual(scale.execute(0xD5, b"\xd50030\x01"), (0, b""))
+
+    def test_reloading_selected_product_refreshes_operator_price(self):
+        self.scale.set_mass(1000)
+        self.assertEqual(self.command(0x50, b"\x01\0" + product(800)), b"\0")
+        self.assertEqual(self.special(0x37, b"\x01\0"), b"\0")
+        self.assertEqual(self.command(0x56, b"\x01"), b"\0")
+        self.assertEqual(self.command(0x50, b"\x01\0" + product(900)), b"\0")
+        self.assertEqual(self.key(0x15), bytes((123,)))
+        self.assertEqual(self.key(0x05), b"\0")
+        self.assertEqual(self.command(0x39), b"\0" + struct.pack("<hIIB", 1000, 900, 900, 0))
+        self.assertEqual(self.command(0x54, b"\x01\0"), b"\0")
+        self.assertEqual(struct.unpack_from("<H", self.reply(request(0x11)), 54), (0,))
 
 
 if __name__ == "__main__":

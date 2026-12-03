@@ -6,6 +6,7 @@ import struct
 from time import monotonic
 
 from catalog import Catalog, LAYOUTS
+from keyboard import KEYBOARD_REQUEST_SIZES, Keyboard
 from weighing import (
     MAX_GRAMS, MAX_PRICE, MAX_TARE_GRAMS, SPECIAL_PASSWORD_COMMANDS, SUMMATOR_REQUEST_SIZES,
     WEIGHING_REQUEST_SIZES, Summator, Weighing, round_ratio,
@@ -21,6 +22,7 @@ CLEAR_DURATION = 0.05
 UNAVAILABLE_DURING_FAST_LOAD = {
     0x09, 0x0A, 0x13, 0x18, 0x19, 0x1A, 0x5A, 0x5B, 0x8C, 0x8D, 0xD0, 0xD1, 0xD2,
     0xD3, 0xD4, 0xD5, 0x2B, 0x2C, 0x2F, *WEIGHING_REQUEST_SIZES, *SUMMATOR_REQUEST_SIZES,
+    0x60, 0x61, 0x80, 0x81, 0x82, 0x83, 0x86, 0x87, 0x88, 0x89, 0xB0, 0xB1,
 }
 BLOCKED_WHILE_PREPACKING = {0x33, 0x35, 0x37}
 
@@ -42,6 +44,7 @@ REQUEST_SIZES = {
     0x2F: 6,  # Write PLU access setting
     **WEIGHING_REQUEST_SIZES,
     **SUMMATOR_REQUEST_SIZES,
+    **KEYBOARD_REQUEST_SIZES,
     0x50: 84,  # Write basic PLU
     0x51: 7,  # Read basic PLU
     0x52: 58,  # Write message line
@@ -52,6 +55,8 @@ REQUEST_SIZES = {
     0x58: 7,  # Read extended PLU
     0x5A: 9,  # Find PLU by item code
     0x5B: 5,  # Find first free PLU
+    0x60: 7,  # Sales totals for a PLU
+    0x61: 5,  # Overall sales totals
     0x8C: 5,  # Read group code purpose
     0x8D: 6,  # Write group code purpose
     0xD0: 5,  # PLU capacity
@@ -116,13 +121,15 @@ class Scale:
         self.broadcast_success = 0
         self.weighing = Weighing()
         self.summator = Summator()
+        self.keyboard = Keyboard()
+        self.pending_mass = None
 
     def close(self):
         self.catalog.close()
 
     def status(self, mode, submode):
         products, messages, lines = self.catalog.capacity
-        keyboard = 1 << 3 if self.keyboard_locked else 0
+        keyboard = int(self.keyboard.upper) | (self.keyboard_locked << 3)
         point = self.catalog.get_setting("point", 2)
         prepack = self.catalog.get_setting("prepack")
         exchange_rate = self.catalog.get_setting("exchange_rate", 100)
@@ -159,10 +166,12 @@ class Scale:
             return 121, b""
 
         clearing = self.clock() < self.clear_until
-        submode = self.clear_submode if clearing else 0
+        submode = self.keyboard.submode(self.weighing)
+        if clearing:
+            submode |= self.clear_submode
         if self.broadcast_enabled:
             submode |= 1 << 6
-        mode = FAST_LOAD_MODE if self.fast_load else 0
+        mode = FAST_LOAD_MODE if self.fast_load else self.keyboard.mode
         if command == 0x12:
             return 0, struct.pack("<HB", mode, submode)
         if clearing or (self.fast_load and command in UNAVAILABLE_DURING_FAST_LOAD):
@@ -170,8 +179,6 @@ class Scale:
         if command == 0xFC:
             return 0, bytes((1, 1, 1, 6, 0, 0)) + DEVICE_NAME
         if command == 0x11:
-            if not self.fast_load:
-                self.weighing.update_input()
             return 0, self.status(mode, submode)
         if command == 0x13:
             return 0, b""
@@ -179,12 +186,15 @@ class Scale:
         if not broadcast:
             if self.failed_attempts >= 5:
                 return 170, b""
-            password = self.special_password if command in SPECIAL_PASSWORD_COMMANDS else self.password
+            requires_special = command == 0x08 or command in SPECIAL_PASSWORD_COMMANDS
+            password = self.special_password if requires_special else self.password
             if request[1:5] != password:
                 self.failed_attempts += 1
                 return 122, b""
             self.failed_attempts = 0
 
+        if command == 0x08:
+            return self.press_key(request[5]), b""
         if command == 0x09:
             if request[5] > 1:
                 return 124, b""
@@ -202,11 +212,13 @@ class Scale:
             self.broadcast_received = self.broadcast_success = 0
             return 0, result
         if command in (0x18, 0x19):
-            if command == 0x18:
-                with self.catalog.db:
+            with self.catalog.db:
+                if command == 0x18:
                     self.catalog.clear()
-                self.weighing.reset_product()
-            # There are no sales writers yet, so clearing totals only changes the submode.
+                    self.weighing.reset_product()
+                    self.keyboard.clear_input()
+                else:
+                    self.catalog.clear_sales()
             self.clear_until = self.clock() + CLEAR_DURATION
             self.clear_submode = 1 if command == 0x18 else 2
             return 0, b""
@@ -216,16 +228,18 @@ class Scale:
             return 0, bytes((self.catalog.get_setting("plu_access"),))
         if command in (0x20, 0x29, 0x2B, 0x2F):
             return self.set_display_setting(command, int.from_bytes(request[5:], "little"))
+        if command in KEYBOARD_REQUEST_SIZES:
+            return self.keyboard.configure(command, self.catalog, request[5:])
         if command in WEIGHING_REQUEST_SIZES:
-            if (command in BLOCKED_WHILE_PREPACKING and self.summator.count
-                    and self.catalog.get_setting("prepack")):
+            if command in BLOCKED_WHILE_PREPACKING and self.prepack_locked:
                 return 145, b""
-            self.weighing.update_input()
             if command == 0x37:
-                return self.select_product(int.from_bytes(request[5:], "little")), b""
+                error = self.select_product(int.from_bytes(request[5:], "little"))
+                if not error:
+                    self.keyboard.clear_input()
+                return error, b""
             return self.weighing.execute(command, request[5:])
         if command in SUMMATOR_REQUEST_SIZES:
-            self.weighing.update_input()
             return self.summator.execute(command, self.weighing, prepack=self.catalog.get_setting("prepack"))
         max_plu, max_messages, message_lines = self.catalog.capacity
         if command == 0xD0:
@@ -252,7 +266,7 @@ class Scale:
         if command == 0x56:
             if request[5] > 1:
                 return 124, b""
-            self.fast_load = bool(request[5])
+            self.set_fast_load(bool(request[5]))
             return 0, b""
         if command == 0x5A:
             code = int.from_bytes(request[5:9], "little")
@@ -263,6 +277,8 @@ class Scale:
         if command == 0x5B:
             plu = self.catalog.first_free()
             return (156, b"") if plu > max_plu else (0, struct.pack("<H", plu))
+        if command == 0x61:
+            return 0, struct.pack("<III", *self.catalog.sales_totals())
         if command in BATCH_RECORDS:
             return self.write_batch(command, request[6:])
         if command in (0x52, 0x53):
@@ -279,12 +295,17 @@ class Scale:
         plu = int.from_bytes(request[5:7], "little")
         if not 1 <= plu <= max_plu:
             return 128, b""
+        if command == 0x60:
+            return 0, struct.pack("<IIH", *self.catalog.product_totals(plu))
         if command in (0x50, 0x57):
             with self.catalog.db:
                 return self.write_product(plu, request[7:], basic=command == 0x50), b""
         if command == 0x54:
             with self.catalog.db:
                 self.catalog.clear_product(plu)
+            if self.weighing.plu == plu:
+                self.weighing.reset_product()
+                self.keyboard.clear_input()
             return 0, b""
 
         return self.read_product(plu, basic=command == 0x51)
@@ -294,6 +315,69 @@ class Scale:
         if product is None:
             return (139 if self.catalog.get_setting("products_cleared") else 140), b""
         return 0, to_basic(product) if basic else product
+
+    def set_mass(self, grams, stable=True):
+        if self.fast_load:
+            self.pending_mass = (grams, stable)
+        else:
+            self.weighing.set_mass(grams, stable)
+
+    def set_fast_load(self, enabled):
+        self.fast_load = enabled
+        if not enabled and self.pending_mass is not None:
+            self.weighing.set_mass(*self.pending_mass)
+            self.pending_mass = None
+
+    @property
+    def prepack_locked(self):
+        return self.summator.count and self.catalog.get_setting("prepack")
+
+    def press_key(self, code):
+        if self.keyboard_locked or self.clock() < self.clear_until:
+            return 123
+        if self.fast_load:
+            if code != 0x05:
+                return 123
+            self.set_fast_load(False)
+            return 0
+        return self.keyboard.press(code, self)
+
+    def console_input(self, action, value):
+        if action == "mass":
+            self.set_mass(*value)
+            grams, stable = value
+            logging.info("Virtual mass: %d g (%s)", grams, "stable" if stable else "unstable")
+        elif action == "key":
+            logging.info("Key 0x%02X: result %d", value, self.press_key(value))
+        else:
+            weight = self.weighing
+            error, cost = weight.cost()
+            logging.info(
+                "Display: PLU %d, %d %s, price %d, cost %d (result %d); subtotal %d, purchases %d",
+                weight.plu, weight.amount, "pcs" if weight.piece else "g", weight.price, cost,
+                error, self.summator.total, self.summator.count,
+            )
+
+    def operator_add(self):
+        weight = self.weighing
+        if not weight.plu and self.catalog.get_setting("forbid_free_price"):
+            return 123
+        error, _ = self.summator.execute(0xE1, weight, prepack=self.catalog.get_setting("prepack"))
+        if not error and self.catalog.get_setting("record_sales"):
+            _, cost = weight.cost()
+            with self.catalog.db:
+                self.catalog.record_sale(weight.plu, weight.piece, cost, weight.amount)
+        return error
+
+    def store_current_price(self):
+        weight = self.weighing
+        error, data = self.read_product(weight.plu)
+        if not error:
+            fields = list(EXTENDED_PRODUCT.unpack(data))
+            fields[3] = weight.price.to_bytes(3, "little")
+            with self.catalog.db:
+                self.catalog.write_product(weight.plu, fields[0], EXTENDED_PRODUCT.pack(*fields))
+        return error
 
     def select_product(self, plu):
         if plu == 0:
@@ -396,6 +480,14 @@ class Scale:
                 return error
 
         self.catalog.write_product(plu, code, data)
+        if self.weighing.plu == plu:
+            weight = self.weighing
+            piece = bool(flags & 0x80)
+            quantity = weight.quantity if piece and weight.piece else None
+            weight.select_product(plu, price_cents, tare, piece)
+            if quantity is not None:
+                weight.quantity = quantity
+            self.keyboard.clear_input()
         name_lines = " ".join(
             part.rstrip(b"\0 ").decode("cp1251", errors="replace")
             for part in (name, name2)
