@@ -1,0 +1,7 @@
+shtrih-off-files/
+.opencode/
+__pycache__/
+/scale.sqlite
+/scale.sqlite-journal
+/scale.sqlite-shm
+/scale.sqlite-wal

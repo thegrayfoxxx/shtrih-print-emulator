@@ -1,0 +1,125 @@
+"""Ethernet framing and socket loop."""
+
+from contextlib import ExitStack
+import logging
+import select
+import socket
+import struct
+from time import monotonic
+
+from scale import BATCH_RECORDS
+
+
+STX = 0x02
+STE = 0x03
+ENQ = b"\x05"
+ACK = b"\x06"
+NAK = b"\x15"
+BUSY = 0x0B
+ACK_TIMEOUT = 1.0
+MAX_BROADCAST_DRAIN = 256
+SYNC_COMMANDS = {0x18, 0x19}
+BROADCAST_COMMANDS = {0x09, 0x13, 0x50, 0x52, 0x55, 0x56, 0x57, 0x59}
+
+
+class UdpProtocol:
+    def __init__(self, scale, *, clock=monotonic):
+        self.scale = scale
+        self.clock = clock
+        self.sync_owner = None
+        self.sync_response = None
+        self.ack_deadline = None
+
+    def reply(self, packet, sender, *, broadcast=False):
+        if broadcast:
+            self.receive_broadcast(packet)
+            return None
+        if self.sync_owner is not None:
+            return self.sync_reply(packet, sender)
+        if packet == ENQ:
+            logging.debug("ENQ → ACK")
+            return ACK
+        if len(packet) < 3 or packet[0] not in (STX, STE):
+            return NAK
+        prefix, length, command = packet[:3]
+        expected_length = 0xFF if command in BATCH_RECORDS else len(packet) - 2
+        if length != expected_length:
+            logging.warning("Unsupported or malformed UDP frame (%d bytes)", len(packet))
+            return NAK
+        if prefix == STE and (command not in SYNC_COMMANDS or self.scale.broadcast_enabled):
+            return NAK
+
+        error, data = self.scale.execute(command, packet[2:])
+        body = bytes((command, error)) + data
+        response = bytes((prefix, len(body))) + body
+        logging.info("Command 0x%02X: result %d (%d data bytes)", command, error, len(data))
+        if prefix == STE:
+            self.sync_owner = sender
+            self.sync_response = response
+            self.ack_deadline = self.clock() + ACK_TIMEOUT
+        return response
+
+    def receive_broadcast(self, packet):
+        if not self.scale.broadcast_enabled or self.sync_owner is not None:
+            return
+        if len(packet) < 3 or packet[0] != STX or packet[2] not in BROADCAST_COMMANDS:
+            return
+        command = packet[2]
+        expected_length = 0xFF if command in BATCH_RECORDS else len(packet) - 2
+        if packet[1] != expected_length:
+            return
+        error, _ = self.scale.execute(command, packet[2:], broadcast=True)
+        self.scale.broadcast_received = (self.scale.broadcast_received + 1) & 0xFFFF
+        if not error:
+            self.scale.broadcast_success = (self.scale.broadcast_success + 1) & 0xFFFF
+        logging.info("Broadcast command 0x%02X: result %d", command, error)
+
+    def sync_reply(self, packet, sender):
+        if sender != self.sync_owner:
+            address, port = self.sync_owner
+            first, second, third, fourth = socket.inet_aton(address)
+            return struct.pack("<5BH", BUSY, second, first, fourth, third, port)
+        if self.ack_deadline is not None and self.clock() >= self.ack_deadline:
+            self.ack_deadline = None
+        if self.ack_deadline is None:
+            if packet == ENQ:
+                self.ack_deadline = self.clock() + ACK_TIMEOUT
+                return self.sync_response
+            return NAK
+        if packet == ACK:
+            self.sync_owner = self.sync_response = self.ack_deadline = None
+            return None
+        if packet == NAK:
+            self.ack_deadline = None
+            return None
+        return NAK
+
+
+def serve(host, port, scale, *, broadcast_address=None):
+    protocol = UdpProtocol(scale)
+    with ExitStack() as stack:
+        server = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        server.bind((host, port))
+        logging.info("ШТРИХ-ПРИНТ 4.5 emulator listening on %s:%d (UDP)", *server.getsockname())
+        listeners = [server]
+        if broadcast_address is not None:
+            broadcast = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            broadcast.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            broadcast.bind((broadcast_address, port))
+            broadcast.setblocking(False)
+            listeners.append(broadcast)
+            logging.info("Listening for broadcast on %s:%d", broadcast_address, port)
+        while True:
+            ready, _, _ = select.select(listeners, [], [])
+            # Process queued broadcast commands before a unicast request for their counts.
+            for listener in reversed(ready):
+                is_broadcast = listener is not server
+                for _ in range(MAX_BROADCAST_DRAIN if is_broadcast else 1):
+                    try:
+                        packet, sender = listener.recvfrom(65535)
+                        response = protocol.reply(packet, sender, broadcast=is_broadcast)
+                        if response is not None:
+                            server.sendto(response, sender)
+                    except (BlockingIOError, ConnectionResetError):
+                        # The broadcast queue can empty; Windows may report late ICMP errors.
+                        break
