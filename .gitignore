@@ -9,3 +9,4 @@ __pycache__/
 /scale*.sqlite-shm
 /scale*.sqlite-wal
 /labels/
+.env
