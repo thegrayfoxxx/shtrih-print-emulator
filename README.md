@@ -14,24 +14,24 @@ uv run shtrih-print-emulator --database scale.sqlite --console
 
 Эмулятор слушает `127.0.0.1:1111` по UDP. В драйвере укажите **порт получателя `1111`**, отдельный **порт отправителя `2111`** и пароль `30` (на проводе — `0030`). Для первой проверки отключите синхронизацию UDP и широковещание. `scale.sqlite` сохраняет каталог и настройки между запусками; без `--database` они хранятся в памяти.
 
-Введите `mass 1250`, чтобы подать нагрузку 1,250 кг, и `display`, чтобы посмотреть состояние. Для проверки загрузки товаров через фирменный драйвер см. [инструкцию для Windows](docs/windows.md).
+Введите `mass 1250`, чтобы подать нагрузку 1,250 кг, и `display`, чтобы посмотреть состояние. Для проверки загрузки товаров через фирменный драйвер см. [инструкцию для Windows](https://github.com/thegrayfoxxx/shtrih-print-emulator/blob/main/docs/windows.md).
 
 ## Возможности
 
 | Что нужно | Как запустить или проверить |
 | --- | --- |
 | Каталог ПЛУ, сообщения и пакетная загрузка | Базовый запуск; сторонние Python-библиотеки не нужны |
-| Взвешивание, тара, клавиатура и сумматор | `--console` — [команды стенда](docs/usage.md#операторская-консоль) |
+| Взвешивание, тара, клавиатура и сумматор | `--console` — [команды стенда](https://github.com/thegrayfoxxx/shtrih-print-emulator/blob/main/docs/usage.md#операторская-консоль) |
 | Обычные, итоговые и тестовые этикетки, EAN‑13 и EAN‑5 | `uv run --extra labels shtrih-print-emulator --console --labels-dir labels` |
 | RS‑232C или сканер при основном обмене по UDP | `uv run --extra serial shtrih-print-emulator` с `--serial-port` или `--scanner-port` |
 | Несколько экземпляров и широковещательная загрузка | Отдельная база для каждого экземпляра; broadcast-приём доступен на Linux |
 
 ## Документация
 
-- [Руководство по запуску](docs/usage.md) — параметры CLI, SQLite, виртуальная масса, печать, COM-порт и сканер.
-- [Проверка в Windows](docs/windows.md) — TestLP, Loader, LabelEditor, 32-битный COM-драйвер и кодировка файлов.
-- [Справочник по протоколу](docs/protocol.md) — кадры, пакетная загрузка, раскладки памяти, профили и коды ошибок.
-- [Разработка](docs/development.md) — структура пакета, тесты, Ruff, ty и сборка.
+- [Руководство по запуску](https://github.com/thegrayfoxxx/shtrih-print-emulator/blob/main/docs/usage.md) — параметры CLI, SQLite, виртуальная масса, печать, COM-порт и сканер.
+- [Проверка в Windows](https://github.com/thegrayfoxxx/shtrih-print-emulator/blob/main/docs/windows.md) — TestLP, Loader, LabelEditor, 32-битный COM-драйвер и кодировка файлов.
+- [Справочник по протоколу](https://github.com/thegrayfoxxx/shtrih-print-emulator/blob/main/docs/protocol.md) — кадры, пакетная загрузка, раскладки памяти, профили и коды ошибок.
+- [Разработка](https://github.com/thegrayfoxxx/shtrih-print-emulator/blob/main/docs/development.md) — структура пакета, тесты, Ruff, ty и сборка.
 
 ### Что проверено
 
@@ -41,4 +41,4 @@ uv run shtrih-print-emulator --database scale.sqlite --console
 
 ## Лицензия
 
-Код и документация эмулятора распространяются под лицензией [MIT](LICENSE).
+Код и документация эмулятора распространяются под лицензией [MIT](https://github.com/thegrayfoxxx/shtrih-print-emulator/blob/main/LICENSE).
