@@ -1,21 +1,37 @@
 """Virtual printer commands, sensors and label content."""
 
-from dataclasses import dataclass
-from datetime import datetime, timedelta
-from decimal import Decimal
 import logging
 import re
 import sqlite3
 import struct
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
 
-from barcodes import build_ean13
-from label_layout import ASSET_REQUEST_SIZES, FORMAT_LENGTHS, Frame, LabelAssets, PositionedImage, PositionedText
-from weighing import MIN_GRAMS
+from .barcodes import build_ean13
+from .label_layout import (
+    ASSET_REQUEST_SIZES,
+    FORMAT_LENGTHS,
+    Frame,
+    LabelAssets,
+    PositionedImage,
+    PositionedText,
+)
+from .weighing import MIN_GRAMS
 
+logger = logging.getLogger(__name__)
 
 PREFIX_DEFAULTS = (20, 21, 29)
-PRINTER_FAULTS = {"ready", "paper-out", "head-open", "not-positioned", "overheat",
-                  "overheat-during", "incomplete", "remove"}
+PRINTER_FAULTS = {
+    "ready",
+    "paper-out",
+    "head-open",
+    "not-positioned",
+    "overheat",
+    "overheat-during",
+    "incomplete",
+    "remove",
+}
 
 # Name, emulator default, wire width, upper bound.
 SETTINGS = {
@@ -96,7 +112,7 @@ class Printer:
         self.renderer = renderer
         self.fault = "ready"
         self.label_present = False
-        self.last_label = None
+        self.last_label: Label | None = None
         self.last_path = None
         self.auto_armed = True
 
@@ -108,9 +124,12 @@ class Printer:
 
     @property
     def flags(self):
-        return (int(self.fault != "paper-out") | (self.label_present << 1)
-                | ((self.fault not in ("not-positioned", "paper-out")) << 2)
-                | ((self.fault == "head-open") << 3))
+        return (
+            int(self.fault != "paper-out")
+            | (self.label_present << 1)
+            | ((self.fault not in ("not-positioned", "paper-out")) << 2)
+            | ((self.fault == "head-open") << 3)
+        )
 
     def execute(self, command, scale, payload):
         catalog = scale.catalog
@@ -125,15 +144,22 @@ class Printer:
             name, _, _, maximum = SETTINGS[command - 1]
             if command == 0x79 and scale.profile.direct_shortcut_codes:
                 name = "print_on_select"
-            return self.set_value(catalog, name, int.from_bytes(payload, "little"), 0, maximum)
+            return self.set_value(
+                catalog, name, int.from_bytes(payload, "little"), 0, maximum
+            )
         if command == 0x25:
             return self.set_value(catalog, "scale_number", payload[0], 1, 99)
         if command == 0x27:
             return self.set_value(catalog, "print_mode", payload[0], 0, 2)
         if command == 0x28:
             threshold = int.from_bytes(payload, "little")
-            return self.set_value(catalog, "print_threshold", threshold,
-                                  MIN_GRAMS if threshold else 0, scale.weighing.maximum)
+            return self.set_value(
+                catalog,
+                "print_threshold",
+                threshold,
+                MIN_GRAMS if threshold else 0,
+                scale.weighing.maximum,
+            )
         if command == 0x76:
             return 0, bytes(prefix(catalog, n) for n in range(3))
         if command == 0x77:
@@ -150,7 +176,9 @@ class Printer:
         if command == 0x42:
             return self.print_total(scale), b""
         if command == 0x44:
-            label = self.simple_label(scale, "test", ("Тест печати", "ШТРИХ-ПРИНТ 4.5", "0123456789"))
+            label = self.simple_label(
+                scale, "test", ("Тест печати", "ШТРИХ-ПРИНТ 4.5", "0123456789")
+            )
             return self.emit(scale, label), b""
         return self.print_report(scale, int.from_bytes(payload, "little")), b""
 
@@ -189,7 +217,6 @@ class Printer:
             return error, b""
         if not cost:
             return 20, b""
-        price = weight.price
         amount = weight.amount
         piece = weight.piece
         error, label = self.make_sale_label(scale, scale.label_product(), amount, cost)
@@ -201,7 +228,11 @@ class Printer:
         result = self.emit(scale, label, sale=sale)
         if result not in (0, 9):
             return result, b""
-        if operator and catalog.get_setting("reset_after_print") and not scale.prepack_locked:
+        if (
+            operator
+            and catalog.get_setting("reset_after_print")
+            and not scale.prepack_locked
+        ):
             scale.reset_product()
         response = b"" if operator else struct.pack("<IhB", cost, amount, piece)
         return result, response
@@ -211,10 +242,17 @@ class Printer:
         if weight.stable and weight.net == 0:
             self.auto_armed = True
             return
-        if not self.auto_armed or weight.piece or not weight.fixed or scale.keyboard.mode:
+        if (
+            not self.auto_armed
+            or weight.piece
+            or not weight.fixed
+            or scale.keyboard.mode
+        ):
             return
         catalog = scale.catalog
-        if catalog.get_setting("print_mode", 1) != 2 or weight.net < catalog.get_setting("print_threshold"):
+        if catalog.get_setting(
+            "print_mode", 1
+        ) != 2 or weight.net < catalog.get_setting("print_threshold"):
             return
         if catalog.get_setting("prepack"):
             result = scale.operator_add()
@@ -235,8 +273,14 @@ class Printer:
         if not prefix(scale.catalog, 2):
             return 149
         prepack = bool(scale.catalog.get_setting("prepack"))
-        item = scale.label_product() if prepack else LabelProduct(names=("Итоговая этикетка",))
-        error, label = self.make_sale_label(scale, item, scale.summator.amount, scale.summator.total, total=True)
+        item = (
+            scale.label_product()
+            if prepack
+            else LabelProduct(names=("Итоговая этикетка",))
+        )
+        error, label = self.make_sale_label(
+            scale, item, scale.summator.amount, scale.summator.total, total=True
+        )
         if error:
             return error
         result = self.emit(scale, label)
@@ -252,12 +296,20 @@ class Printer:
             return 128
         if plu:
             cost, amount, count = catalog.product_totals(plu)
-            lines = (f"Отчёт по ПЛУ {plu}", f"Сумма: {money(cost, point)}",
-                     f"Масса / количество: {amount}", f"Операций: {count}")
+            lines = (
+                f"Отчёт по ПЛУ {plu}",
+                f"Сумма: {money(cost, point)}",
+                f"Масса / количество: {amount}",
+                f"Операций: {count}",
+            )
         else:
             by_weight, by_piece, products = catalog.sales_totals()
-            lines = ("Общие итоги продаж", f"Весовые вне базы: {money(by_weight, point)}",
-                     f"Штучные вне базы: {money(by_piece, point)}", f"По ПЛУ: {money(products, point)}")
+            lines = (
+                "Общие итоги продаж",
+                f"Весовые вне базы: {money(by_weight, point)}",
+                f"Штучные вне базы: {money(by_piece, point)}",
+                f"По ПЛУ: {money(products, point)}",
+            )
         return self.emit(scale, self.simple_label(scale, "report", lines))
 
     @staticmethod
@@ -266,87 +318,158 @@ class Printer:
 
     def make_sale_label(self, scale, item, amount, cost, *, total=False):
         catalog = scale.catalog
-        layout_number = item.format_override - 1 if item.format_override else catalog.get_setting("label_format")
+        layout_number = (
+            item.format_override - 1
+            if item.format_override
+            else catalog.get_setting("label_format")
+        )
         layout = self.assets.layout(layout_number)
         if not layout.length:
             return 7, None
         custom = layout_number >= len(FORMAT_LENGTHS)
         prepack = bool(catalog.get_setting("prepack"))
-        structure = item.structure_override or catalog.get_setting("barcode_structure", 7)
+        structure = item.structure_override or catalog.get_setting(
+            "barcode_structure", 7
+        )
         barcode_at = layout.coords["barcode"]
         if custom and not (barcode_at[1] and barcode_at[2]):
             structure = 0
-        prefix_type = item.prefix_override - 1 if item.prefix_override else catalog.get_setting("prefix_type")
+        prefix_type = (
+            item.prefix_override - 1
+            if item.prefix_override
+            else catalog.get_setting("prefix_type")
+        )
         logical_number = catalog.get_setting("scale_number", 1)
         piece = scale.weighing.piece
-        barcode_prefix = (logical_number, item.group, prefix(catalog, 2 if total else int(piece)),
-                          catalog.get_setting("gs1_prefix"))[prefix_type]
-        manual_barcode = scale.keyboard.barcode_value if scale.weighing.plu and (not total or prepack) else ""
+        barcode_prefix = (
+            logical_number,
+            item.group,
+            prefix(catalog, 2 if total else int(piece)),
+            catalog.get_setting("gs1_prefix"),
+        )[prefix_type]
+        manual_barcode = (
+            scale.keyboard.barcode_value
+            if scale.weighing.plu and (not total or prepack)
+            else ""
+        )
         if manual_barcode and (not custom or (barcode_at[1] and barcode_at[2])):
             ean13 = manual_barcode
         else:
             if structure and ((structure >= 10) != (prefix_type == 3)):
                 return 106, None
             try:
-                ean13 = build_ean13(structure, prefix=barcode_prefix, item=item.code, cost=cost,
-                                    amount=amount, enterprise=catalog.get_setting("gs1_enterprise"),
-                                    total_without_weight=total and not prepack)
+                ean13 = build_ean13(
+                    structure,
+                    prefix=barcode_prefix,
+                    item=item.code,
+                    cost=cost,
+                    amount=amount,
+                    enterprise=catalog.get_setting("gs1_enterprise"),
+                    total_without_weight=total and not prepack,
+                )
             except ValueError:
                 return 14, None
         now = scale.current_time()
         # A supplied date of sale is the base; otherwise use manufacture or weighing time.
         expires = None
         if item.shelf_days or item.expires:
-            expires = (item.expires or item.manufactured or now) + timedelta(days=item.shelf_days)
+            expires = (item.expires or item.manufactured or now) + timedelta(
+                days=item.shelf_days
+            )
         ean5 = ""
         if ean13 and (not total or prepack):
-            ean5 = self.make_addon(catalog.get_setting("ean5"), amount, piece, expires, item.shelf_days)
+            ean5 = self.make_addon(
+                catalog.get_setting("ean5"), amount, piece, expires, item.shelf_days
+            )
         fields = catalog.get_setting("print_fields", 0xFF)
         point = catalog.get_setting("point", 2)
         number = catalog.get_setting("label_number")
-        names = self.label_names(catalog, item, total=total, prepack=prepack, has_plu=bool(scale.weighing.plu))
+        names = self.label_names(
+            catalog,
+            item,
+            total=total,
+            prepack=prepack,
+            has_plu=bool(scale.weighing.plu),
+        )
         kind = "total" if total else "product"
         certificate = "" if item.certificate.startswith("%") else item.certificate
         images = self.assets.images(item.image_mask, certificate)
         if custom:
-            values = self.custom_values(scale, item, names, amount, cost, now, expires, total=total)
+            values = self.custom_values(
+                scale, item, names, amount, cost, now, expires, total=total
+            )
             currencies = self.assets.currencies() if fields & 0x80 else None
             elements = layout.elements(values, images, currencies)
             if not elements and not ean13:
                 return 7, None
-            return 0, Label(kind, number, layout.length, (), ean13, ean5, elements, barcode_at, layout.test_line)
+            return 0, Label(
+                kind,
+                number,
+                layout.length,
+                (),
+                ean13,
+                ean5,
+                elements,
+                barcode_at,
+                layout.test_line,
+            )
 
         lines = list(names)
         if fields & 0x40:
             price = money(scale.weighing.price, point)
-            lines.append(f"Стоимость: {money(cost, point)}" if total
-                         else f"Цена: {price}   Сумма: {money(cost, point)}")
+            lines.append(
+                f"Стоимость: {money(cost, point)}"
+                if total
+                else f"Цена: {price}   Сумма: {money(cost, point)}"
+            )
         if total:
             lines.append(f"Покупок: {scale.summator.count}")
         if not total or prepack:
-            lines.append(f"Количество: {amount}" if piece else f"Масса: {amount // 1000},{amount % 1000:03d} кг")
+            lines.append(
+                f"Количество: {amount}"
+                if piece
+                else f"Масса: {amount // 1000},{amount % 1000:03d} кг"
+            )
         if expires and fields & 0x20:
             lines.append(f"Годен до: {scale.display.date_text(expires, year=4)}")
         if not total and not piece and fields & 0x10 and scale.weighing.tare:
             lines.append(f"Тара: {scale.weighing.tare} г")
-        packed_at = " ".join(part for part in (
-            scale.display.date_text(now, year=4) if fields & 1 else "",
-            scale.display.time_text(now) if fields & 2 else "",
-        ) if part)
+        packed_at = " ".join(
+            part
+            for part in (
+                scale.display.date_text(now, year=4) if fields & 1 else "",
+                scale.display.time_text(now) if fields & 2 else "",
+            )
+            if part
+        )
         if packed_at:
             lines.append(f"Упаковано: {packed_at}")
-        identifiers = " ".join(part for part in (f"Весы №{logical_number}" if fields & 8 else "",
-                                                  f"№{number:04d}" if fields & 4 else "") if part)
+        identifiers = " ".join(
+            part
+            for part in (
+                f"Весы №{logical_number}" if fields & 8 else "",
+                f"№{number:04d}" if fields & 4 else "",
+            )
+            if part
+        )
         if identifiers:
             lines.append(identifiers)
-        return 0, Label(kind, number, layout.length, tuple(lines), ean13, ean5, layout.elements({}, images))
+        return 0, Label(
+            kind,
+            number,
+            layout.length,
+            tuple(lines),
+            ean13,
+            ean5,
+            layout.elements({}, images),
+        )
 
     def label_names(self, catalog, item, *, total, prepack, has_plu):
         if total and not prepack:
             return (self.assets.text(0x92) or "Итоговая этикетка",)
         if not has_plu:
             return (self.assets.text(0x90) or "Товар",)
-        return item.names[:catalog.get_setting("name_lines", 2)]
+        return item.names[: catalog.get_setting("name_lines", 2)]
 
     def custom_values(self, scale, item, names, amount, cost, now, expires, *, total):
         catalog = scale.catalog
@@ -356,29 +479,44 @@ class Printer:
         fields = catalog.get_setting("print_fields", 0xFF)
         selected = weight.plu if not total or prepack else 0
         values = {
-            "name": names, "shop": tuple(self.assets.text(0x94, i) for i in (1, 2)),
+            "name": names,
+            "shop": tuple(self.assets.text(0x94, i) for i in (1, 2)),
             "date": (scale.display.date_text(now),) if fields & 1 else (),
             "time": (scale.display.time_text(now, seconds=True),) if fields & 2 else (),
-            "expires": (scale.display.date_text(expires),) if expires and fields & 0x20 else (),
-            "number": (f"{catalog.get_setting('label_number'):04d}",) if fields & 4 else (),
-            "scale": (str(catalog.get_setting("scale_number", 1)),) if fields & 8 else (),
+            "expires": (scale.display.date_text(expires),)
+            if expires and fields & 0x20
+            else (),
+            "number": (f"{catalog.get_setting('label_number'):04d}",)
+            if fields & 4
+            else (),
+            "scale": (str(catalog.get_setting("scale_number", 1)),)
+            if fields & 8
+            else (),
             "group": (str(item.group),) if selected else (),
-            "plu": (str(selected),), "code": (str(item.code),),
+            "plu": (str(selected),),
+            "code": (str(item.code),),
             "purchases": (str(scale.summator.count),) if total else (),
-            "packed_title": ("Упаковано",), "expires_title": ("Годен до",),
+            "packed_title": ("Упаковано",),
+            "expires_title": ("Годен до",),
             "amount_title": ("Кол-во" if weight.piece else "Масса",),
             "price_title": ("Цена, руб/шт" if weight.piece else "Цена, руб/кг",),
-            "cost_title": ("Стоимость",), "shelf_title": ("Срок годности",),
-            "manufactured_title": ("Дата изготовления",), "gross_title": ("Масса брутто",),
+            "cost_title": ("Стоимость",),
+            "shelf_title": ("Срок годности",),
+            "manufactured_title": ("Дата изготовления",),
+            "gross_title": ("Масса брутто",),
         }
         if not total or prepack:
-            values["amount"] = (str(amount) if weight.piece else self.kilograms(amount),)
+            values["amount"] = (
+                str(amount) if weight.piece else self.kilograms(amount),
+            )
         if fields & 0x40:
             values["cost"] = (money(cost, point),)
             if not total:
                 values["price"] = (money(weight.price, point),)
         if selected:
-            values["manufactured"] = (scale.display.date_text(item.manufactured or now),)
+            values["manufactured"] = (
+                scale.display.date_text(item.manufactured or now),
+            )
             if item.shelf_days:
                 values["shelf_days"] = (str(item.shelf_days),)
         if not total and not weight.piece:
@@ -390,12 +528,13 @@ class Printer:
                 values["calculated_net"] = (self.kilograms(net),)
         exchange_rate = catalog.get_setting("exchange_rate", 100)
         if fields & 0x40 and weight.currency_enabled and exchange_rate:
-            converted = (cost * 10 ** point + exchange_rate // 2) // exchange_rate
+            converted = (cost * 10**point + exchange_rate // 2) // exchange_rate
             values["equivalent"] = (money(converted, point),)
         _, max_messages, lines = catalog.capacity
         if 1 <= item.message <= max_messages:
             values["message"] = tuple(
-                self.assets.decode_message(item.message, line) for line in range(1, lines + 1)
+                self.assets.decode_message(item.message, line)
+                for line in range(1, lines + 1)
             )
         for index in range(1, 6):
             text = self.assets.text(0x99, index)
@@ -425,12 +564,15 @@ class Printer:
         if self.renderer is not None:
             offset = catalog.get_setting("print_offset")
             try:
-                path = self.renderer.write(label, scale.serial_number,
-                                           rotate=catalog.get_setting("print_rotate"),
-                                           offset=8 - offset if offset else 0,
-                                           incomplete=incomplete)
+                path = self.renderer.write(
+                    label,
+                    scale.serial_number,
+                    rotate=catalog.get_setting("print_rotate"),
+                    offset=8 - offset if offset else 0,
+                    incomplete=incomplete,
+                )
             except OSError as error:
-                logging.error("Unable to write label: %s", error)
+                logger.error("Unable to write label: %s", error)
                 return 115
         try:
             with catalog.db:
@@ -444,5 +586,10 @@ class Printer:
         self.last_label = label
         self.last_path = path
         self.label_present = not catalog.get_setting("print_stock")
-        logging.info("Printed %s label %04d%s", label.kind, label.number, f": {path}" if path else "")
+        logger.info(
+            "Printed %s label %04d%s",
+            label.kind,
+            label.number,
+            f": {path}" if path else "",
+        )
         return 9 if incomplete else 0

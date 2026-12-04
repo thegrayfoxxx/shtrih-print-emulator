@@ -3,7 +3,6 @@
 import sqlite3
 from contextlib import closing
 
-
 # Number of PLUs, number of messages, lines per message (command D5h).
 LAYOUTS = (
     (22700, 0, 0),
@@ -45,7 +44,9 @@ class Catalog:
         self.db.close()
 
     def get_setting(self, name, default=0):
-        row = self.db.execute("SELECT value FROM settings WHERE name = ?", (name,)).fetchone()
+        row = self.db.execute(
+            "SELECT value FROM settings WHERE name = ?", (name,)
+        ).fetchone()
         return default if row is None else row[0]
 
     def set_setting(self, name, value):
@@ -55,7 +56,9 @@ class Catalog:
         )
 
     def label_data(self, name, default=b""):
-        row = self.db.execute("SELECT data FROM label_data WHERE name = ?", (name,)).fetchone()
+        row = self.db.execute(
+            "SELECT data FROM label_data WHERE name = ?", (name,)
+        ).fetchone()
         return default if row is None else row[0]
 
     def set_label_data(self, name, data):
@@ -87,14 +90,19 @@ class Catalog:
         self.set_setting("products_cleared", 1)
 
     def write_product(self, plu, code, data):
-        self.db.execute("""
+        self.db.execute(
+            """
             INSERT INTO products VALUES (?, ?, ?)
             ON CONFLICT(plu) DO UPDATE SET code = excluded.code, data = excluded.data
-        """, (plu, code, data))
+        """,
+            (plu, code, data),
+        )
         self.db.execute("DELETE FROM settings WHERE name = 'products_cleared'")
 
     def read_product(self, plu):
-        row = self.db.execute("SELECT data FROM products WHERE plu = ?", (plu,)).fetchone()
+        row = self.db.execute(
+            "SELECT data FROM products WHERE plu = ?", (plu,)
+        ).fetchone()
         return None if row is None else row[0]
 
     def clear_product(self, plu):
@@ -102,7 +110,8 @@ class Catalog:
 
     def find_product(self, code):
         row = self.db.execute(
-            "SELECT plu FROM products WHERE code = ? ORDER BY plu LIMIT 1", (code,),
+            "SELECT plu FROM products WHERE code = ? ORDER BY plu LIMIT 1",
+            (code,),
         ).fetchone()
         return None if row is None else row[0]
 
@@ -116,31 +125,39 @@ class Catalog:
         return candidate
 
     def write_message(self, number, line, data):
-        self.db.execute("""
+        self.db.execute(
+            """
             INSERT INTO messages VALUES (?, ?, ?)
             ON CONFLICT(number, line) DO UPDATE SET data = excluded.data
-        """, (number, line, data))
+        """,
+            (number, line, data),
+        )
 
     def read_message(self, number, line):
         row = self.db.execute(
-            "SELECT data FROM messages WHERE number = ? AND line = ?", (number, line),
+            "SELECT data FROM messages WHERE number = ? AND line = ?",
+            (number, line),
         ).fetchone()
         return b" " * 50 if row is None else row[0]
 
     def record_sale(self, plu, piece, cost, amount):
         # A PLU has one totals row. Only sales outside the catalog use two categories.
         piece_key = int(piece and plu == 0)
-        self.db.execute("""
+        self.db.execute(
+            """
             INSERT INTO sales VALUES (?, ?, ?, ?, 1)
             ON CONFLICT(plu, piece) DO UPDATE SET
                 cost = MIN(sales.cost + excluded.cost, 4294967295),
                 amount = MIN(sales.amount + excluded.amount, 4294967295),
                 count = MIN(sales.count + 1, 65535)
-        """, (plu, piece_key, cost, amount))
+        """,
+            (plu, piece_key, cost, amount),
+        )
 
     def product_totals(self, plu):
         row = self.db.execute(
-            "SELECT cost, amount, count FROM sales WHERE plu = ? AND piece = 0", (plu,),
+            "SELECT cost, amount, count FROM sales WHERE plu = ? AND piece = 0",
+            (plu,),
         ).fetchone()
         return (0, 0, 0) if row is None else row
 

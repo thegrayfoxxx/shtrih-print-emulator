@@ -2,12 +2,19 @@
 
 from datetime import timedelta
 
-from label_layout import decode_text
-
+from .label_layout import decode_text
 
 DISPLAY_REQUEST_SIZES = {
-    0x21: 8, 0x22: 8, 0x23: 6, 0x24: 6, 0x2A: 6,
-    0x8E: 5, 0x8F: 6, 0x96: 5, 0x97: 27, 0x98: 27,
+    0x21: 8,
+    0x22: 8,
+    0x23: 6,
+    0x24: 6,
+    0x2A: 6,
+    0x8E: 5,
+    0x8F: 6,
+    0x96: 5,
+    0x97: 27,
+    0x98: 27,
 }
 DISPLAY_SETTINGS = {
     0x23: ("time_format", 1),
@@ -35,7 +42,10 @@ class Display:
 
     @property
     def plu_expired(self):
-        return self.plu_period != 0 and self.clock() - self.last_activity >= self.plu_period
+        return (
+            self.plu_period != 0
+            and self.clock() - self.last_activity >= self.plu_period
+        )
 
     @property
     def advertisement(self):

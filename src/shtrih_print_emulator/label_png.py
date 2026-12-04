@@ -5,8 +5,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
-from barcodes import ean5_pattern, ean13_pattern
-from label_layout import FONT_DIMENSIONS, Frame, PositionedImage, PositionedText
+from .barcodes import ean5_pattern, ean13_pattern
+from .label_layout import FONT_DIMENSIONS, Frame, PositionedImage, PositionedText
 
 
 class PngRenderer:
@@ -14,7 +14,9 @@ class PngRenderer:
         try:
             from PIL import Image, ImageDraw, ImageFont
         except ImportError as error:
-            raise ValueError("PNG labels require Pillow (python -m pip install Pillow)") from error
+            raise ValueError(
+                "PNG labels require Pillow (python -m pip install Pillow)"
+            ) from error
         if font_path is None:
             candidates = (
                 Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "arial.ttf",
@@ -23,7 +25,9 @@ class PngRenderer:
             )
             font_path = next((path for path in candidates if path.is_file()), None)
             if font_path is None:
-                raise ValueError("No font found; pass --label-font with a Cyrillic TrueType font")
+                raise ValueError(
+                    "No font found; pass --label-font with a Cyrillic TrueType font"
+                )
         self.Image = Image
         self.ImageDraw = ImageDraw
         self.heading = ImageFont.truetype(str(font_path), 22)
@@ -56,19 +60,27 @@ class PngRenderer:
             shifted.paste(image, (0, offset))
             image = shifted
         if incomplete:
-            self.ImageDraw.Draw(image).rectangle((0, height // 2, width - 1, height - 1), fill=255)
+            self.ImageDraw.Draw(image).rectangle(
+                (0, height // 2, width - 1, height - 1), fill=255
+            )
         image = image.convert("1", dither=self.Image.Dither.NONE)
 
-        destination = self.directory / f"{serial_number}-{label.number:04d}-{label.kind}-{uuid4().hex[:12]}.png"
+        destination = (
+            self.directory
+            / f"{serial_number}-{label.number:04d}-{label.kind}-{uuid4().hex[:12]}.png"
+        )
         # Publish only a complete file and do not overwrite another process's label.
-        handle = NamedTemporaryFile(dir=self.directory, suffix=".tmp", delete=False)
-        temporary = Path(handle.name)
+        temporary = None
         try:
-            with handle:
+            with NamedTemporaryFile(
+                dir=self.directory, suffix=".tmp", delete=False
+            ) as handle:
+                temporary = Path(handle.name)
                 image.save(handle, format="PNG")
             temporary.replace(destination)
         finally:
-            temporary.unlink(missing_ok=True)
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
         return destination
 
     def draw_standard_text(self, draw, label, width, height):
@@ -125,8 +137,12 @@ class PngRenderer:
         if key not in self.glyph_cache:
             width, height = FONT_DIMENSIONS[font]
             canvas = self.Image.new("L", (26, 30), 255)
-            self.ImageDraw.Draw(canvas).text((1, 0), character, font=self.glyph_font, fill=0)
-            self.glyph_cache[key] = canvas.resize((width, height), self.Image.Resampling.LANCZOS)
+            self.ImageDraw.Draw(canvas).text(
+                (1, 0), character, font=self.glyph_font, fill=0
+            )
+            self.glyph_cache[key] = canvas.resize(
+                (width, height), self.Image.Resampling.LANCZOS
+            )
         return self.glyph_cache[key]
 
     def draw_barcode(self, draw, label, x, y, height):
@@ -136,7 +152,9 @@ class PngRenderer:
             addon_x = x + 2 * 95 + 16
             inset = min(18, height // 2)
             draw.text((addon_x, y), label.ean5, fill=0, font=self.digits)
-            self.draw_bars(draw, addon_x, y + inset, ean5_pattern(label.ean5), height - inset)
+            self.draw_bars(
+                draw, addon_x, y + inset, ean5_pattern(label.ean5), height - inset
+            )
         if label.test_line and height > 40:
             draw.rectangle((x, y, x + 2 * 95 - 1, y + 15), fill=0)
 

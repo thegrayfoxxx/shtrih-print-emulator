@@ -1,15 +1,15 @@
+import struct
+import unittest
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-import struct
 from tempfile import TemporaryDirectory
-import unittest
 
-from scale import Scale
-from barcodes import build_ean13
-from label_layout import PositionedImage, PositionedText
-from udp import UdpProtocol
-
+from shtrih_print_emulator.barcodes import build_ean13
+from shtrih_print_emulator.label_layout import PositionedImage, PositionedText
+from shtrih_print_emulator.printer import Label
+from shtrih_print_emulator.scale import Scale
+from shtrih_print_emulator.udp import UdpProtocol
 
 HOST = ("127.0.0.1", 2111)
 
@@ -34,11 +34,25 @@ def product(price):
 
 def extended_product(price, *, code=1234, message=0):
     basic = product(price)
-    return struct.pack("<I", code) + basic[4:70] + struct.pack("<H", message) + basic[72:] + b"\0" * 3
+    return (
+        struct.pack("<I", code)
+        + basic[4:70]
+        + struct.pack("<H", message)
+        + basic[72:]
+        + b"\0" * 3
+    )
 
 
 def batch(command, *records):
-    return bytes((2, 255, command)) + b"0030" + bytes((len(records),)) + b"".join(records)
+    return (
+        bytes((2, 255, command)) + b"0030" + bytes((len(records),)) + b"".join(records)
+    )
+
+
+def printed_label(scale: Scale) -> Label:
+    label = scale.printer.last_label
+    assert label is not None, "Expected the scale to print a label"
+    return label
 
 
 class ScaleTests(unittest.TestCase):
@@ -72,50 +86,77 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(len(status), 76)
         self.assertEqual(status[:6], b"\x02\x4a\x11\x0045")
         self.assertEqual(int.from_bytes(status[11:13], "little"), 22700)
-        self.assertEqual(self.reply(bytes.fromhex("020112")), bytes.fromhex("02051200000000"))
+        self.assertEqual(
+            self.reply(bytes.fromhex("020112")), bytes.fromhex("02051200000000")
+        )
 
     def test_write_read_and_update_basic_product(self):
         self.assertEqual(self.reply(request(0x51, self.first_plu)), b"\x02\x02\x51\x8c")
         for price in (12990, 13450):
             fields = product(price)
-            self.assertEqual(self.reply(request(0x50, self.first_plu + fields)),
-                             b"\x02\x02\x50\x00")
-            self.assertEqual(self.reply(request(0x51, self.first_plu)),
-                             frame(b"\x51\x00" + fields))
+            self.assertEqual(
+                self.reply(request(0x50, self.first_plu + fields)), b"\x02\x02\x50\x00"
+            )
+            self.assertEqual(
+                self.reply(request(0x51, self.first_plu)), frame(b"\x51\x00" + fields)
+            )
         self.assertEqual(self.command(0x5B), b"\0\x02\0")
 
     def test_basic_and_extended_reads_share_a_table(self):
         basic = product(12990)
         extended = basic[:63] + b"\x76" + basic[64:] + b"\x03\x06\x1a"
-        self.assertEqual(self.reply(request(0x57, self.first_plu + extended)),
-                         b"\x02\x02\x57\x00")
-        self.assertEqual(self.reply(request(0x58, self.first_plu)),
-                         frame(b"\x58\x00" + extended))
-        self.assertEqual(self.reply(request(0x51, self.first_plu)),
-                         frame(b"\x51\x00" + basic))
+        self.assertEqual(
+            self.reply(request(0x57, self.first_plu + extended)), b"\x02\x02\x57\x00"
+        )
+        self.assertEqual(
+            self.reply(request(0x58, self.first_plu)), frame(b"\x58\x00" + extended)
+        )
+        self.assertEqual(
+            self.reply(request(0x51, self.first_plu)), frame(b"\x51\x00" + basic)
+        )
 
     def test_invalid_frames_and_writes_do_not_modify_table(self):
         self.assertEqual(self.reply(b"\x02\x06\x11"), b"\x15")
         self.assertEqual(self.reply(request(0x50, self.first_plu)), b"\x02\x02\x50\x79")
-        self.assertEqual(self.reply(request(0x50, b"9999\x01\x00" + product(12990))),
-                         b"\x02\x02\x50\x7a")
-        self.assertEqual(self.reply(request(0x50, b"0030\x00\x00" + product(12990))),
-                         b"\x02\x02\x50\x80")
-        self.assertEqual(self.reply(request(0x50, self.first_plu + product(1000000))),
-                         b"\x02\x02\x50\x83")
+        self.assertEqual(
+            self.reply(request(0x50, b"9999\x01\x00" + product(12990))),
+            b"\x02\x02\x50\x7a",
+        )
+        self.assertEqual(
+            self.reply(request(0x50, b"0030\x00\x00" + product(12990))),
+            b"\x02\x02\x50\x80",
+        )
+        self.assertEqual(
+            self.reply(request(0x50, self.first_plu + product(1000000))),
+            b"\x02\x02\x50\x83",
+        )
         self.assertEqual(self.command(0x5B), b"\0\x01\0")
 
     def test_layout_capacity_status_and_clear(self):
-        capacities = ((22700, 0, 0), (13700, 4000, 4), (4900, 4000, 8),
-                      (2900, 2900, 12), (1800, 1800, 20), (1200, 1200, 30))
+        capacities = (
+            (22700, 0, 0),
+            (13700, 4000, 4),
+            (4900, 4000, 8),
+            (2900, 2900, 12),
+            (1800, 1800, 20),
+            (1200, 1200, 30),
+        )
         for layout, capacity in enumerate(capacities):
             with self.subTest(layout=layout):
                 self.assertEqual(self.command(0xD5, bytes((layout,))), b"\0")
-                self.assertEqual(self.command(0xD0), b"\0" + struct.pack("<H", capacity[0]))
-                self.assertEqual(self.command(0xD1), b"\0" + struct.pack("<H", capacity[1]))
+                self.assertEqual(
+                    self.command(0xD0), b"\0" + struct.pack("<H", capacity[0])
+                )
+                self.assertEqual(
+                    self.command(0xD1), b"\0" + struct.pack("<H", capacity[1])
+                )
                 self.assertEqual(self.command(0xD2), bytes((0, capacity[2])))
-                self.assertEqual(struct.unpack_from("<HHB", self.reply(request(0x11)), 11), capacity)
-        self.assertEqual(self.command(0x57, b"\x01\0" + extended_product(12990, message=1)), b"\0")
+                self.assertEqual(
+                    struct.unpack_from("<HHB", self.reply(request(0x11)), 11), capacity
+                )
+        self.assertEqual(
+            self.command(0x57, b"\x01\0" + extended_product(12990, message=1)), b"\0"
+        )
         self.assertEqual(self.command(0xD5, b"\0"), bytes((155,)))
         self.assertEqual(self.command(0x18), b"\0")
         self.assertEqual(self.reply(request(0x12))[3:], b"\0\0\0\x01")
@@ -130,7 +171,9 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0x58, b"\x01\0"), bytes((140,)))
 
     def test_fast_load_and_extended_batch(self):
-        records = [struct.pack("<H", plu) + extended_product(plu * 100) for plu in range(1, 7)]
+        records = [
+            struct.pack("<H", plu) + extended_product(plu * 100) for plu in range(1, 7)
+        ]
         packet = batch(0x55, *records)
         self.assertGreater(len(packet), 255)
         self.assertEqual(self.command(0x56, b"\x01"), b"\0")
@@ -161,7 +204,12 @@ class ScaleTests(unittest.TestCase):
     def test_plu_batch_reports_bad_product_and_keeps_preceding_products(self):
         first, invalid, later = b"\x01\0", b"\x02\0", b"\x03\0"
         fields = extended_product(12990)
-        packet = batch(0x55, first + fields, invalid + extended_product(100, code=0), later + fields)
+        packet = batch(
+            0x55,
+            first + fields,
+            invalid + extended_product(100, code=0),
+            later + fields,
+        )
         self.assertEqual(self.reply(packet)[3:], bytes((130,)) + invalid)
         self.assertEqual(self.command(0x58, first), b"\0" + fields)
         self.assertEqual(self.command(0x58, invalid), bytes((140,)))
@@ -172,16 +220,30 @@ class ScaleTests(unittest.TestCase):
             path = Path(directory) / "scale.sqlite"
             with closing(Scale(database=path)) as scale:
                 protocol = UdpProtocol(scale)
-                self.assertEqual(protocol.reply(request(0xD5, b"0030\x01"), HOST)[3:], b"\0")
+                self.assertEqual(
+                    protocol.reply(request(0xD5, b"0030\x01"), HOST)[3:], b"\0"
+                )
                 fields = extended_product(199, message=1)
-                self.assertEqual(protocol.reply(request(0x57, self.first_plu + fields), HOST)[3:], b"\0")
+                self.assertEqual(
+                    protocol.reply(request(0x57, self.first_plu + fields), HOST)[3:],
+                    b"\0",
+                )
                 line = b"0030\x01\0\x01"
-                self.assertEqual(protocol.reply(request(0x52, line + b"X" * 50), HOST)[3:], b"\0")
+                self.assertEqual(
+                    protocol.reply(request(0x52, line + b"X" * 50), HOST)[3:], b"\0"
+                )
             with closing(Scale(database=path)) as scale:
                 protocol = UdpProtocol(scale)
-                self.assertEqual(protocol.reply(request(0xD2, b"0030"), HOST)[3:], b"\0\x04")
-                self.assertEqual(protocol.reply(request(0x58, self.first_plu), HOST)[3:], b"\0" + fields)
-                self.assertEqual(protocol.reply(request(0x53, line), HOST)[3:], b"\0" + b"X" * 50)
+                self.assertEqual(
+                    protocol.reply(request(0xD2, b"0030"), HOST)[3:], b"\0\x04"
+                )
+                self.assertEqual(
+                    protocol.reply(request(0x58, self.first_plu), HOST)[3:],
+                    b"\0" + fields,
+                )
+                self.assertEqual(
+                    protocol.reply(request(0x53, line), HOST)[3:], b"\0" + b"X" * 50
+                )
 
     def test_synchronized_reply_repeats_without_clearing_again(self):
         self.assertEqual(self.command(0x50, b"\x01\0" + product(100)), b"\0")
@@ -227,14 +289,22 @@ class ScaleTests(unittest.TestCase):
         self.scale.set_mass(1374)
         self.assertEqual(self.command(0x33, struct.pack("<I", 199)), b"\0")
         self.assertEqual(self.command(0x38), b"\0" + struct.pack("<h", 1125))
-        self.assertEqual(self.command(0x39), b"\0" + struct.pack("<hIIB", 1125, 199, 224, 0))
-        self.assertEqual(self.command(0x3A), b"\0" + struct.pack("<BhhB", 0x1D, 1125, 200, 0))
+        self.assertEqual(
+            self.command(0x39), b"\0" + struct.pack("<hIIB", 1125, 199, 224, 0)
+        )
+        self.assertEqual(
+            self.command(0x3A), b"\0" + struct.pack("<BhhB", 0x1D, 1125, 200, 0)
+        )
         status = self.reply(request(0x11))
         self.assertEqual(status[41], 0x1D)
-        self.assertEqual(struct.unpack_from("<hhIIHBB", status, 42), (1125, 200, 199, 224, 0, 0, 0))
+        self.assertEqual(
+            struct.unpack_from("<hhIIHBB", status, 42), (1125, 200, 199, 224, 0, 0, 0)
+        )
         self.assertEqual(self.command(0x56, b"\x01"), b"\0")
         self.scale.set_mass(1500)
-        self.assertEqual(struct.unpack_from("<h", self.reply(request(0x11)), 42), (1125,))
+        self.assertEqual(
+            struct.unpack_from("<h", self.reply(request(0x11)), 42), (1125,)
+        )
         self.assertEqual(self.command(0x56, b"\0"), b"\0")
         self.assertEqual(self.command(0x38), b"\0" + struct.pack("<h", 1250))
 
@@ -242,9 +312,13 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0x33, struct.pack("<I", 999999)), b"\0")
         self.scale.set_mass(1500, False)
         self.assertEqual(self.command(0x38), bytes((152,)))
-        self.assertEqual(self.command(0x39), bytes((152,)) + struct.pack("<hIIB", 1500, 999999, 0, 0))
+        self.assertEqual(
+            self.command(0x39), bytes((152,)) + struct.pack("<hIIB", 1500, 999999, 0, 0)
+        )
         self.scale.set_mass(1500)
-        self.assertEqual(self.command(0x39), bytes((153,)) + struct.pack("<hIIB", 1500, 999999, 0, 0))
+        self.assertEqual(
+            self.command(0x39), bytes((153,)) + struct.pack("<hIIB", 1500, 999999, 0, 0)
+        )
         self.scale.set_mass(16000)
         state = self.command(0x3A)
         self.assertTrue(state[1] & 0x40)
@@ -260,11 +334,15 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.special(0x37, b"\x02\0"), bytes((141,)))
         self.assertEqual(self.command(0x38), bytes((123,)))
         self.assertEqual(self.command(0x34, b"\x03"), b"\0")
-        self.assertEqual(self.command(0x39), b"\0" + struct.pack("<hIIB", 3, 250, 750, 1))
+        self.assertEqual(
+            self.command(0x39), b"\0" + struct.pack("<hIIB", 3, 250, 750, 1)
+        )
         self.assertEqual(self.command(0x2B, struct.pack("<I", 200)), b"\0")
         self.assertEqual(self.command(0x36, b"\x01"), b"\0")
         status = self.reply(request(0x11))
-        self.assertEqual(struct.unpack_from("<hhIIHBB", status, 42), (3, 0, 250, 750, 1, 1, 1))
+        self.assertEqual(
+            struct.unpack_from("<hhIIHBB", status, 42), (3, 0, 250, 750, 1, 1, 1)
+        )
         self.assertEqual(struct.unpack_from("<II", status, 58), (200, 375))
         self.assertEqual(self.special(0x37, b"\0\0"), b"\0")
         self.assertEqual(self.command(0x34, b"\x03"), bytes((123,)))
@@ -311,7 +389,9 @@ class ScaleTests(unittest.TestCase):
             self.assertEqual(self.key(digit), b"\0")
         self.assertEqual(self.key(0x01), b"\0")
         self.assertEqual(self.reply(request(0x12))[3:], b"\0\0\0\0")
-        self.assertEqual(struct.unpack_from("<I", self.reply(request(0x11)), 46), (399,))
+        self.assertEqual(
+            struct.unpack_from("<I", self.reply(request(0x11)), 46), (399,)
+        )
         self.assertEqual(self.command(0x81, b"\0"), b"\0")
         self.assertEqual(self.key(ord("8")), bytes((123,)))
         self.assertEqual(self.command(0x81, b"\x01"), b"\0")
@@ -338,7 +418,9 @@ class ScaleTests(unittest.TestCase):
         self.time += 1
         self.assertEqual(self.reply(b"\x05"), b"\x03\x02\x08\0")
         self.assertIsNone(self.reply(b"\x06"))
-        self.assertEqual(self.command(0x60, b"\x01\0"), b"\0" + struct.pack("<IIH", 1000, 1250, 1))
+        self.assertEqual(
+            self.command(0x60, b"\x01\0"), b"\0" + struct.pack("<IIH", 1000, 1250, 1)
+        )
         self.assertEqual(self.command(0x61), b"\0" + struct.pack("<III", 0, 0, 1000))
         self.assertEqual(self.key(0x10), b"\0")
         self.assertEqual(self.reply(request(0x12))[3:], b"\0\x10\0\0")
@@ -351,12 +433,17 @@ class ScaleTests(unittest.TestCase):
             with closing(Scale(database=path)) as scale:
                 scale.set_mass(1000)
                 self.assertEqual(scale.execute(0x87, b"\x870030\x01"), (0, b""))
-                self.assertEqual(scale.execute(0x33, b"\x330030" + struct.pack("<I", 800)), (0, b""))
+                self.assertEqual(
+                    scale.execute(0x33, b"\x330030" + struct.pack("<I", 800)), (0, b"")
+                )
                 self.assertEqual(scale.press_key(0x15), 0)
                 self.assertEqual(scale.execute(0x35, b"\x350030\x01"), (0, b""))
                 self.assertEqual(scale.press_key(0x15), 0)
             with closing(Scale(database=path, clock=lambda: self.time)) as scale:
-                self.assertEqual(scale.execute(0x61, b"\x610030"), (0, struct.pack("<III", 800, 800, 0)))
+                self.assertEqual(
+                    scale.execute(0x61, b"\x610030"),
+                    (0, struct.pack("<III", 800, 800, 0)),
+                )
                 self.assertEqual(scale.execute(0x18, b"\x180030"), (0, b""))
                 self.time += 1
                 self.assertEqual(scale.execute(0xD5, b"\xd50030\x01"), (155, b""))
@@ -374,11 +461,15 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0x50, b"\x01\0" + product(900)), b"\0")
         self.assertEqual(self.key(0x15), bytes((123,)))
         self.assertEqual(self.key(0x05), b"\0")
-        self.assertEqual(self.command(0x39), b"\0" + struct.pack("<hIIB", 1000, 900, 900, 0))
+        self.assertEqual(
+            self.command(0x39), b"\0" + struct.pack("<hIIB", 1000, 900, 900, 0)
+        )
         self.assertEqual(self.command(0x54, b"\x01\0"), b"\0")
         self.assertEqual(struct.unpack_from("<H", self.reply(request(0x11)), 54), (0,))
 
-    def test_label_command_returns_sale_details_but_only_operator_print_records_sale(self):
+    def test_label_command_returns_sale_details_but_only_operator_print_records_sale(
+        self,
+    ):
         self.scale.set_mass(1250)
         self.assertEqual(self.command(0x87, b"\x01"), b"\0")
         self.assertEqual(self.command(0x85, b"\x01"), b"\0")
@@ -386,13 +477,17 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0x50, b"\x01\0" + product(800)), b"\0")
         self.assertEqual(self.special(0x37, b"\x01\0"), b"\0")
         self.assertEqual(self.special(0x41), b"\0" + struct.pack("<IhB", 1000, 1250, 0))
-        label = self.scale.printer.last_label
-        self.assertEqual((label.kind, label.number, label.length_mm), ("product", 0, 30))
+        label = printed_label(self.scale)
+        self.assertEqual(
+            (label.kind, label.number, label.length_mm), ("product", 0, 30)
+        )
         self.assertEqual((label.ean13, label.ean5), ("0101234012507", "01250"))
         self.assertIn("Яблоки", label.lines)
         self.assertEqual(self.command(0x60, b"\x01\0"), b"\0" * 11)
         self.assertEqual(self.key(0x0B), b"\0")
-        self.assertEqual(self.command(0x60, b"\x01\0"), b"\0" + struct.pack("<IIH", 1000, 1250, 1))
+        self.assertEqual(
+            self.command(0x60, b"\x01\0"), b"\0" + struct.pack("<IIH", 1000, 1250, 1)
+        )
         status = self.reply(request(0x11))
         self.assertEqual(struct.unpack_from("<H", status, 19), (2,))
         self.assertEqual(struct.unpack_from("<H", status, 54), (0,))
@@ -400,8 +495,13 @@ class ScaleTests(unittest.TestCase):
     def test_printer_faults_feed_and_partial_print(self):
         self.scale.set_mass(1000)
         self.assertEqual(self.command(0x33, struct.pack("<I", 200)), b"\0")
-        for fault, code in (("paper-out", 1), ("not-positioned", 2), ("head-open", 3),
-                            ("overheat", 5), ("overheat-during", 6)):
+        for fault, code in (
+            ("paper-out", 1),
+            ("not-positioned", 2),
+            ("head-open", 3),
+            ("overheat", 5),
+            ("overheat-during", 6),
+        ):
             self.scale.printer.set_fault(fault)
             self.assertEqual(self.special(0x41), bytes((code,)))
             self.assertIsNone(self.scale.printer.last_label)
@@ -410,13 +510,15 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0x4A), b"\0\x05")
         self.assertEqual(self.command(0x7D, b"\x01"), b"\0")
         self.scale.printer.set_fault("incomplete")
-        self.assertEqual(self.special(0x41), b"\x09" + struct.pack("<IhB", 200, 1000, 0))
+        self.assertEqual(
+            self.special(0x41), b"\x09" + struct.pack("<IhB", 200, 1000, 0)
+        )
         self.assertEqual(self.command(0x4A), b"\0\x07")
         self.assertEqual(self.special(0x41), bytes((4,)))
         self.scale.printer.set_fault("remove")
         self.scale.printer.set_fault("ready")
         self.assertEqual(self.command(0x44), b"\0")
-        self.assertEqual(self.scale.printer.last_label.kind, "test")
+        self.assertEqual(printed_label(self.scale).kind, "test")
 
     def test_synchronized_print_replay_does_not_consume_a_second_label(self):
         self.scale.set_mass(1000)
@@ -427,7 +529,7 @@ class ScaleTests(unittest.TestCase):
         self.time += 1
         self.assertEqual(self.reply(b"\x05"), expected)
         self.assertIsNone(self.reply(b"\x06"))
-        self.assertEqual(self.scale.printer.last_label.number, 0)
+        self.assertEqual(printed_label(self.scale).number, 0)
         self.assertEqual(struct.unpack_from("<H", self.reply(request(0x11)), 19), (1,))
 
     def test_printer_formats_and_sales_report(self):
@@ -444,24 +546,32 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0x57, b"\x01\0" + fields), b"\0")
         self.assertEqual(self.special(0x37, b"\x01\0"), b"\0")
         self.assertEqual(self.special(0x41)[0], 0)
-        label = self.scale.printer.last_label
+        label = printed_label(self.scale)
         self.assertEqual((label.length_mm, label.ean5), (40, "06526"))
         self.assertTrue(label.ean13.startswith("23"))
         self.assertEqual(self.command(0x42), bytes((146,)))
         self.assertEqual(self.command(0xE1), b"\0")
         self.assertEqual(self.command(0x42), b"\0")
-        self.assertEqual(self.scale.printer.last_label.kind, "total")
+        self.assertEqual(printed_label(self.scale).kind, "total")
         self.assertEqual(self.command(0xE0), bytes(8))
         self.assertEqual(self.command(0x45, b"\x01\0"), b"\0")
-        self.assertEqual(self.scale.printer.last_label.kind, "report")
+        self.assertEqual(printed_label(self.scale).kind, "report")
 
     def test_ean13_structure_checks_item_digit_and_field_width(self):
-        self.assertEqual(build_ean13(1, prefix=1, item=34, cost=1250, amount=0, enterprise=0), "0100034712501")
-        self.assertEqual(build_ean13(10, prefix=1, item=34, cost=0, amount=0, enterprise=12345), "0010012345341")
+        self.assertEqual(
+            build_ean13(1, prefix=1, item=34, cost=1250, amount=0, enterprise=0),
+            "0100034712501",
+        )
+        self.assertEqual(
+            build_ean13(10, prefix=1, item=34, cost=0, amount=0, enterprise=12345),
+            "0010012345341",
+        )
         with self.assertRaises(ValueError):
             build_ean13(6, prefix=1, item=34, cost=0, amount=10000, enterprise=0)
 
-    def test_auto_print_rearms_after_unloading_and_add_prints_without_double_accounting(self):
+    def test_auto_print_rearms_after_unloading_and_add_prints_without_double_accounting(
+        self,
+    ):
         self.assertEqual(self.command(0x87, b"\x01"), b"\0")
         self.assertEqual(self.command(0x27, b"\x02"), b"\0")
         self.assertEqual(self.command(0x28, struct.pack("<H", 800)), b"\0")
@@ -471,15 +581,15 @@ class ScaleTests(unittest.TestCase):
         self.scale.set_mass(950, False)
         self.assertIsNone(self.scale.printer.last_label)
         self.scale.set_mass(1000)
-        self.assertEqual(self.scale.printer.last_label.number, 0)
+        self.assertEqual(printed_label(self.scale).number, 0)
         self.scale.set_mass(1100)
-        self.assertEqual(self.scale.printer.last_label.number, 0)
+        self.assertEqual(printed_label(self.scale).number, 0)
         self.scale.set_mass(0)
         self.scale.set_mass(1250)
-        self.assertEqual(self.scale.printer.last_label.number, 1)
+        self.assertEqual(printed_label(self.scale).number, 1)
         self.assertEqual(self.command(0x79, b"\x01"), b"\0")
         self.assertEqual(self.key(0x15), b"\0")
-        self.assertEqual(self.scale.printer.last_label.number, 2)
+        self.assertEqual(printed_label(self.scale).number, 2)
         self.assertEqual(self.command(0x61), b"\0" + struct.pack("<III", 2800, 0, 0))
 
     def test_custom_layout_uses_protocol_coordinates_fonts_and_graphics(self):
@@ -511,7 +621,9 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0xC2, b"\x01\x01\x80"), bytes((163,)))
         self.assertEqual(self.command(0xC2, b"\x01\x30" + currency), b"\0")
         logo = b"\x80" * 8
-        self.assertEqual(self.command(0xC0, b"\x01\x01\x01\x01" + logo.ljust(100, b"\0")), b"\0")
+        self.assertEqual(
+            self.command(0xC0, b"\x01\x01\x01\x01" + logo.ljust(100, b"\0")), b"\0"
+        )
         self.assertEqual(self.command(0xC3, b"\x01\x0b\x15"), b"\0")
         fields = bytearray(extended_product(800))
         fields[72] = 1
@@ -521,14 +633,19 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0x71, b"\x0a"), b"\0")
         self.scale.set_mass(1250)
         self.assertEqual(self.special(0x41)[0], 0)
-        label = self.scale.printer.last_label
-        self.assertEqual((label.length_mm, label.barcode_at, label.test_line), (45, (3, 31, 8), True))
-        self.assertEqual(label.elements, (
-            PositionedText((2, 4), ("Яблоки",), 5),
-            PositionedText((30, 8), ("  10,00",), 5, currency),
-            PositionedText((12, 15), ("Состав",), 0),
-            PositionedImage((11, 21), (1, 1), logo, "AB12"),
-        ))
+        label = printed_label(self.scale)
+        self.assertEqual(
+            (label.length_mm, label.barcode_at, label.test_line), (45, (3, 31, 8), True)
+        )
+        self.assertEqual(
+            label.elements,
+            (
+                PositionedText((2, 4), ("Яблоки",), 5),
+                PositionedText((30, 8), ("  10,00",), 5, currency),
+                PositionedText((12, 15), ("Состав",), 0),
+                PositionedImage((11, 21), (1, 1), logo, "AB12"),
+            ),
+        )
 
     def test_graphic_upload_is_atomic_and_label_settings_persist(self):
         with TemporaryDirectory() as directory:
@@ -570,7 +687,7 @@ class ScaleTests(unittest.TestCase):
         self.scale.set_mass(1000)
         self.assertEqual(self.command(0x33, struct.pack("<I", 800)), b"\0")
         self.assertEqual(self.special(0x41)[0], 0)
-        self.assertIn("Упаковано: 2028.02.29 07:45 PM", self.scale.printer.last_label.lines)
+        self.assertIn("Упаковано: 2028.02.29 07:45 PM", printed_label(self.scale).lines)
 
     def test_operator_timeout_and_display_messages(self):
         message = "Внимание".encode("cp1251").ljust(22)
@@ -610,24 +727,39 @@ class ScaleTests(unittest.TestCase):
         self.assertIn("#####\n#####\n", messages.output[-1])
 
     def test_scale_constructions_report_ids_and_shortcut_ranges(self):
-        for model, construction, count in (("standard", 0, 90), ("c", 1, 240), ("m", 2, 90),
-                                           ("f", 3, 36), ("pv", 4, 36)):
+        for model, construction, count in (
+            ("standard", 0, 90),
+            ("c", 1, 240),
+            ("m", 2, 90),
+            ("f", 3, 36),
+            ("pv", 4, 36),
+        ):
             with self.subTest(model=model), closing(Scale(model=model)) as scale:
                 status = UdpProtocol(scale).reply(request(0x11), HOST)
                 self.assertEqual(struct.unpack_from("<H", status, 6)[0], construction)
-                self.assertEqual(scale.execute(0xB0, b"\xb00030" + bytes((count,))), (0, b"\xff" + bytes(4)))
-                self.assertEqual(scale.execute(0xB0, b"\xb00030" + bytes((count + 1,))), (124, b""))
+                self.assertEqual(
+                    scale.execute(0xB0, b"\xb00030" + bytes((count,))),
+                    (0, b"\xff" + bytes(4)),
+                )
+                self.assertEqual(
+                    scale.execute(0xB0, b"\xb00030" + bytes((count + 1,))), (124, b"")
+                )
 
     def test_c_construction_uses_direct_keys_and_print_on_plu_selection(self):
         with closing(Scale(model="c")) as scale:
             scale.set_mass(1250)
-            self.assertEqual(scale.execute(0x50, b"\x500030\x01\0" + product(800)), (0, b""))
-            self.assertEqual(scale.execute(0xB1, b"\xb10030\xf0" + struct.pack("<BI", 1, 1)), (0, b""))
+            self.assertEqual(
+                scale.execute(0x50, b"\x500030\x01\0" + product(800)), (0, b"")
+            )
+            self.assertEqual(
+                scale.execute(0xB1, b"\xb10030\xf0" + struct.pack("<BI", 1, 1)),
+                (0, b""),
+            )
             self.assertEqual(scale.execute(0x79, b"\x790030\x01"), (0, b""))
             self.assertEqual(scale.execute(0x8A, b"\x8a0030"), (0, b"\x01"))
             self.assertEqual(scale.press_key(240), 0)
             self.assertEqual(scale.weighing.plu, 1)
-            self.assertEqual(scale.printer.last_label.kind, "product")
+            self.assertEqual(printed_label(scale).kind, "product")
             self.assertEqual(scale.execute(0xB2, b"\xb20030"), (0, b"\x01"))
             self.assertEqual(scale.execute(0xB3, b"\xb30030\x02"), (0, b""))
             self.assertEqual(scale.press_key(247), 123)
@@ -641,19 +773,34 @@ class ScaleTests(unittest.TestCase):
 
     def test_pack110_identification_and_large_attached_scale_limits(self):
         for capacity in (15, 60, 300):
-            with self.subTest(capacity=capacity), closing(Scale(model="pack110", pack_max_kg=capacity)) as scale:
+            with (
+                self.subTest(capacity=capacity),
+                closing(Scale(model="pack110", pack_max_kg=capacity)) as scale,
+            ):
                 protocol = UdpProtocol(scale)
                 identity = protocol.reply(request(0xFC), HOST)
                 self.assertEqual(identity[4:10], b"\x01\x01\x01\x04\x01\0")
                 self.assertEqual(identity[10:].decode("cp1251"), "Штрих-ПАК110")
                 scale.set_mass(capacity * 1000)
                 status = protocol.reply(request(0x11), HOST)
-                self.assertEqual(status[16:18], bytes((capacity if capacity < 255 else 0, 0)))
+                self.assertEqual(
+                    status[16:18], bytes((capacity if capacity < 255 else 0, 0))
+                )
                 if capacity < 60:
-                    self.assertEqual(scale.execute(0x38, b"\x380030"), (0, struct.pack("<h", 15000)))
+                    self.assertEqual(
+                        scale.execute(0x38, b"\x380030"), (0, struct.pack("<h", 15000))
+                    )
                 else:
-                    for command, password in ((0x38, b"0030"), (0x39, b"0030"), (0x3A, b"0030"), (0x41, b"0000")):
-                        self.assertEqual(scale.execute(command, bytes((command,)) + password), (123, b""))
+                    for command, password in (
+                        (0x38, b"0030"),
+                        (0x39, b"0030"),
+                        (0x3A, b"0030"),
+                        (0x41, b"0000"),
+                    ):
+                        self.assertEqual(
+                            scale.execute(command, bytes((command,)) + password),
+                            (123, b""),
+                        )
 
 
 if __name__ == "__main__":

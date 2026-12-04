@@ -1,23 +1,31 @@
 """ШТРИХ-ПРИНТ 4.5 commands and device state."""
 
-from datetime import date, datetime
 import logging
-from queue import Empty
 import struct
+from datetime import date, datetime
+from queue import Empty
 from time import monotonic
 
-from barcodes import STRUCTURES, ean13_check_digit
-from catalog import Catalog, LAYOUTS
-from display import DISPLAY_REQUEST_SIZES, Display
-from keyboard import KEYBOARD_REQUEST_SIZES, Keyboard
-from printer import PRINT_REQUEST_SIZES, LabelProduct, Printer
-from profiles import PROFILES
-from weighing import (
-    MAX_GRAMS, MAX_PRICE, MAX_TARE_GRAMS, SPECIAL_PASSWORD_COMMANDS, SUMMATOR_REQUEST_SIZES,
-    WEIGHING_REQUEST_SIZES, Summator, Weighing, round_ratio,
+from .barcodes import STRUCTURES, ean13_check_digit
+from .catalog import LAYOUTS, Catalog
+from .display import DISPLAY_REQUEST_SIZES, Display
+from .keyboard import KEYBOARD_REQUEST_SIZES, Keyboard
+from .printer import PRINT_REQUEST_SIZES, LabelProduct, Printer
+from .profiles import PROFILES
+from .weighing import (
+    MAX_GRAMS,
+    MAX_PRICE,
+    MAX_TARE_GRAMS,
+    SPECIAL_PASSWORD_COMMANDS,
+    SUMMATOR_REQUEST_SIZES,
+    WEIGHING_REQUEST_SIZES,
+    Summator,
+    Weighing,
+    round_ratio,
 )
-from wire import BAUD_RATES
+from .wire import BAUD_RATES
 
+logger = logging.getLogger(__name__)
 
 DEVICE_NAME = "ШТРИХ-ПРИНТ".encode("cp1251")
 PACK_DEVICE_NAME = "Штрих-ПАК110".encode("cp1251")
@@ -28,7 +36,16 @@ FAST_LOAD_MODE = 1 << 14
 CLEAR_DURATION = 0.05
 # Mode 15 in Appendix 6 freezes weighing and printing, but permits catalog/configuration reads.
 UNAVAILABLE_DURING_FAST_LOAD = {
-    0x18, 0x19, 0x40, 0x41, 0x42, 0x44, 0x45, 0xB3, *WEIGHING_REQUEST_SIZES, *SUMMATOR_REQUEST_SIZES,
+    0x18,
+    0x19,
+    0x40,
+    0x41,
+    0x42,
+    0x44,
+    0x45,
+    0xB3,
+    *WEIGHING_REQUEST_SIZES,
+    *SUMMATOR_REQUEST_SIZES,
 }
 BLOCKED_WHILE_PREPACKING = {0x33, 0x35, 0x37}
 
@@ -85,20 +102,49 @@ def to_extended(data):
         BASIC_PRODUCT.unpack(data)
     )
     return EXTENDED_PRODUCT.pack(
-        code, name, name2, price.to_bytes(3, "little"), 0,
-        shelf_life, tare, group, message, image, certificate, b"\0" * 3,
+        code,
+        name,
+        name2,
+        price.to_bytes(3, "little"),
+        0,
+        shelf_life,
+        tare,
+        group,
+        message,
+        image,
+        certificate,
+        b"\0" * 3,
     )
 
 
 def to_basic(data):
-    code, name, name2, price, _, shelf_life, tare, group, message, flags, certificate, _ = (
-        EXTENDED_PRODUCT.unpack(data)
-    )
+    (
+        code,
+        name,
+        name2,
+        price,
+        _,
+        shelf_life,
+        tare,
+        group,
+        message,
+        flags,
+        certificate,
+        _,
+    ) = EXTENDED_PRODUCT.unpack(data)
     images = flags & 0b11
     first_image = images & -images
     return BASIC_PRODUCT.pack(
-        code, name, name2, int.from_bytes(price, "little"),
-        shelf_life, tare, group, message, first_image, certificate,
+        code,
+        name,
+        name2,
+        int.from_bytes(price, "little"),
+        shelf_life,
+        tare,
+        group,
+        message,
+        first_image,
+        certificate,
     )
 
 
@@ -115,9 +161,19 @@ def valid_date(day, month, year):
 
 
 class Scale:
-    def __init__(self, password="0030", *, database=":memory:", serial_number=1,
-                 special_password="0000", clock=monotonic, now=datetime.now, renderer=None, model="standard",
-                 pack_max_kg=None):
+    def __init__(
+        self,
+        password="0030",
+        *,
+        database=":memory:",
+        serial_number=1,
+        special_password="0000",
+        clock=monotonic,
+        now=datetime.now,
+        renderer=None,
+        model="standard",
+        pack_max_kg=None,
+    ):
         self.initial_password = password
         self.special_password = special_password.encode("ascii")
         self.serial_number = serial_number
@@ -133,7 +189,11 @@ class Scale:
         self.broadcast_enabled = False
         self.broadcast_received = 0
         self.broadcast_success = 0
-        self.weighing = Weighing(pack_max_kg * 1000 if self.profile.pack_printer and pack_max_kg else MAX_GRAMS)
+        self.weighing = Weighing(
+            pack_max_kg * 1000
+            if self.profile.pack_printer and pack_max_kg
+            else MAX_GRAMS
+        )
         self.summator = Summator()
         self.keyboard = Keyboard(self.profile)
         self.display = Display(self.catalog, self.clock)
@@ -146,7 +206,9 @@ class Scale:
         return f"{value:04d}".encode("ascii")
 
     def exchange_settings(self):
-        return self.catalog.get_setting("baud_code", 2), self.catalog.get_setting("byte_timeout", 100)
+        return self.catalog.get_setting("baud_code", 2), self.catalog.get_setting(
+            "byte_timeout", 100
+        )
 
     def current_time(self):
         return self.display.current_time(self.now())
@@ -171,22 +233,62 @@ class Scale:
         _, cost = weight.cost()
         equivalent = 0
         if weight.currency_enabled and exchange_rate:
-            equivalent = round_ratio(cost * 10 ** point, exchange_rate)
+            equivalent = round_ratio(cost * 10**point, exchange_rate)
         now = self.current_time()
         date_format = self.catalog.get_setting("date_format")
         time_format = self.catalog.get_setting("time_format", 1)
         sound = self.catalog.get_setting("sound", 1)
         return (
-            struct.pack("<2sH3BHH", b"45", self.profile.construction, 20, 11, 17, products, messages)
-            + struct.pack("<4BHH2B", lines, maximum_kg if maximum_kg < 255 else 0, division, logical_number,
-                          label_number, mode, submode, keyboard)
-            + bytes((now.day, now.month, now.year % 100, now.hour, now.minute, now.second))
-            + struct.pack("<7BH2B", date_format, time_format, 0, point, prepack, sound, print_mode, print_threshold,
-                          self.printer.flags, weight.flags)
-            + struct.pack("<hhIIHBB", status_amount, weight.tare, weight.price, cost, weight.plu,
-                          weight.piece, weight.currency_enabled)
+            struct.pack(
+                "<2sH3BHH",
+                b"45",
+                self.profile.construction,
+                20,
+                11,
+                17,
+                products,
+                messages,
+            )
+            + struct.pack(
+                "<4BHH2B",
+                lines,
+                maximum_kg if maximum_kg < 255 else 0,
+                division,
+                logical_number,
+                label_number,
+                mode,
+                submode,
+                keyboard,
+            )
+            + bytes(
+                (now.day, now.month, now.year % 100, now.hour, now.minute, now.second)
+            )
+            + struct.pack(
+                "<7BH2B",
+                date_format,
+                time_format,
+                0,
+                point,
+                prepack,
+                sound,
+                print_mode,
+                print_threshold,
+                self.printer.flags,
+                weight.flags,
+            )
+            + struct.pack(
+                "<hhIIHBB",
+                status_amount,
+                weight.tare,
+                weight.price,
+                cost,
+                weight.plu,
+                weight.piece,
+                weight.currency_enabled,
+            )
             + struct.pack("<II", exchange_rate, equivalent)
-            + self.summator.encode() + b"\0\0\x01"
+            + self.summator.encode()
+            + b"\0\0\x01"
         )
 
     def execute(self, command, request, *, broadcast=False, serial=False):
@@ -208,7 +310,9 @@ class Scale:
         elif len(request) != REQUEST_SIZES[command]:
             return 121, b""
 
-        if (serial and command in (0x0A, 0x0B)) or (not serial and command in (0x14, 0x15, 0x17)):
+        if (serial and command in (0x0A, 0x0B)) or (
+            not serial and command in (0x14, 0x15, 0x17)
+        ):
             return 167, b""
         self.expire_operator_plu()
         clearing = self.clock() < self.clear_until
@@ -233,20 +337,26 @@ class Scale:
         if command == 0x11:
             return 0, self.status(mode, submode)
         if command == 0x13:
-            logging.debug("Beeper")
+            logger.debug("Beeper")
             return 0, b""
 
         if not broadcast:
             if self.failed_attempts >= 5:
                 return 170, b""
-            requires_special = command in (0x08, 0x41) or command in SPECIAL_PASSWORD_COMMANDS
+            requires_special = (
+                command in (0x08, 0x41) or command in SPECIAL_PASSWORD_COMMANDS
+            )
             password = self.special_password if requires_special else self.password
             if request[1:5] != password:
                 self.failed_attempts += 1
                 return 122, b""
             self.failed_attempts = 0
 
-        if self.profile.pack_printer and self.weighing.maximum >= 60000 and command in (0x38, 0x39, 0x3A, 0x41):
+        if (
+            self.profile.pack_printer
+            and self.weighing.maximum >= 60000
+            and command in (0x38, 0x39, 0x3A, 0x41)
+        ):
             return 123, b""
         if command == 0x08:
             return self.press_key(request[5]), b""
@@ -298,7 +408,9 @@ class Scale:
         if command == 0x2C:
             return 0, bytes((self.catalog.get_setting("plu_access"),))
         if command in (0x20, 0x29, 0x2B, 0x2F):
-            return self.set_display_setting(command, int.from_bytes(request[5:], "little"))
+            return self.set_display_setting(
+                command, int.from_bytes(request[5:], "little")
+            )
         if command in DISPLAY_REQUEST_SIZES:
             return self.display.execute(command, request[5:], self.now())
         if command in PRINT_REQUEST_SIZES:
@@ -315,7 +427,9 @@ class Scale:
                 return error, b""
             return self.weighing.execute(command, request[5:])
         if command in SUMMATOR_REQUEST_SIZES:
-            return self.summator.execute(command, self.weighing, prepack=self.catalog.get_setting("prepack"))
+            return self.summator.execute(
+                command, self.weighing, prepack=self.catalog.get_setting("prepack")
+            )
         max_plu, max_messages, message_lines = self.catalog.capacity
         if command == 0xD0:
             return 0, struct.pack("<H", max_plu)
@@ -329,10 +443,14 @@ class Scale:
                 return 124, b""
             return (0 if self.catalog.set_layout_if_empty(layout) else 155), b""
         if command in (0x8C, 0xD3):
-            name, default = ("group_purpose", 0) if command == 0x8C else ("name_lines", 2)
+            name, default = (
+                ("group_purpose", 0) if command == 0x8C else ("name_lines", 2)
+            )
             return 0, bytes((self.catalog.get_setting(name, default),))
         if command in (0x8D, 0xD4):
-            name, maximum = ("group_purpose", 1) if command == 0x8D else ("name_lines", 2)
+            name, maximum = (
+                ("group_purpose", 1) if command == 0x8D else ("name_lines", 2)
+            )
             if request[5] > maximum:
                 return 124, b""
             with self.catalog.db:
@@ -453,36 +571,49 @@ class Scale:
         if action == "mass":
             self.set_mass(*value)
             grams, stable = value
-            logging.info("Virtual mass: %d g (%s)", grams, "stable" if stable else "unstable")
+            logger.info(
+                "Virtual mass: %d g (%s)", grams, "stable" if stable else "unstable"
+            )
         elif action == "key":
-            logging.info("Key 0x%02X: result %d", value, self.press_key(value))
+            logger.info("Key 0x%02X: result %d", value, self.press_key(value))
         elif action == "printer":
             self.printer.set_fault(value)
-            logging.info("Printer: %s", value)
+            logger.info("Printer: %s", value)
         else:
             self.expire_operator_plu()
             message = self.display.urgent or self.display.advertisement
             if message:
-                logging.info("Display message: %s", message)
+                logger.info("Display message: %s", message)
                 return
             weight = self.weighing
             error, cost = weight.cost()
-            logging.info(
+            logger.info(
                 "Display: PLU %d, %d %s, price %d, cost %d (result %d); subtotal %d, purchases %d",
-                weight.plu, weight.amount, "pcs" if weight.piece else "g", weight.price, cost,
-                error, self.summator.total, self.summator.count,
+                weight.plu,
+                weight.amount,
+                "pcs" if weight.piece else "g",
+                weight.price,
+                cost,
+                error,
+                self.summator.total,
+                self.summator.count,
             )
             for index in (1, 2):
                 glyph = self.catalog.label_data(f"screen-currency-{index}")
                 if glyph and (index == 1 or weight.currency_enabled):
-                    rows = ["".join("#" if row & (1 << bit) else "." for bit in range(3, 8)) for row in glyph]
-                    logging.info("Display currency %d:\n%s", index, "\n".join(rows))
+                    rows = [
+                        "".join("#" if row & (1 << bit) else "." for bit in range(3, 8))
+                        for row in glyph
+                    ]
+                    logger.info("Display currency %d:\n%s", index, "\n".join(rows))
 
     def operator_add(self):
         weight = self.weighing
         if not weight.plu and self.catalog.get_setting("forbid_free_price"):
             return 123
-        error, _ = self.summator.execute(0xE1, weight, prepack=self.catalog.get_setting("prepack"))
+        error, _ = self.summator.execute(
+            0xE1, weight, prepack=self.catalog.get_setting("prepack")
+        )
         if not error and self.catalog.get_setting("record_sales"):
             _, cost = weight.cost()
             with self.catalog.db:
@@ -498,35 +629,59 @@ class Scale:
             fields = list(EXTENDED_PRODUCT.unpack(data))
             fields[3] = weight.price.to_bytes(3, "little")
             with self.catalog.db:
-                self.catalog.write_product(weight.plu, fields[0], EXTENDED_PRODUCT.pack(*fields))
+                self.catalog.write_product(
+                    weight.plu, fields[0], EXTENDED_PRODUCT.pack(*fields)
+                )
         return error
 
     def label_product(self):
         data = self.catalog.read_product(self.weighing.plu)
         if data is None:
             return LabelProduct()
-        code, name, second, _, priorities, shelf_days, _, group, message, flags, certificate, expires = (
-            EXTENDED_PRODUCT.unpack(data)
-        )
+        (
+            code,
+            name,
+            second,
+            _,
+            priorities,
+            shelf_days,
+            _,
+            group,
+            message,
+            flags,
+            certificate,
+            expires,
+        ) = EXTENDED_PRODUCT.unpack(data)
         names = tuple(
             text.rstrip(b" \0").decode("cp1251", errors="replace")
-            for text in (name, second) if text.rstrip(b" \0")
+            for text in (name, second)
+            if text.rstrip(b" \0")
         )
         manufactured = None
         if self.catalog.get_setting("group_purpose"):
             day, month, year = group >> 11, (group >> 7) & 15, group & 127
             if group and valid_date(day, month, year):
-                manufactured = self.current_time().replace(year=2000 + year, month=month, day=day)
+                manufactured = self.current_time().replace(
+                    year=2000 + year, month=month, day=day
+                )
             group = 0
         expiry = None
         if any(expires):
             day, month, year = expires
             expiry = self.current_time().replace(year=2000 + year, month=month, day=day)
         return LabelProduct(
-            code=code, names=names or ("Товар",), group=group, shelf_days=shelf_days,
-            expires=expiry, manufactured=manufactured, format_override=priorities & 15,
-            structure_override=priorities >> 4, prefix_override=(flags >> 4) & 7,
-            message=message, image_mask=flags & 15, certificate=certificate.rstrip(b" \0").decode("ascii", "replace"),
+            code=code,
+            names=names or ("Товар",),
+            group=group,
+            shelf_days=shelf_days,
+            expires=expiry,
+            manufactured=manufactured,
+            format_override=priorities & 15,
+            structure_override=priorities >> 4,
+            prefix_override=(flags >> 4) & 7,
+            message=message,
+            image_mask=flags & 15,
+            certificate=certificate.rstrip(b" \0").decode("ascii", "replace"),
         )
 
     def select_product(self, plu):
@@ -543,7 +698,9 @@ class Scale:
         if error:
             return error
         _, _, _, price, _, _, tare, _, _, flags, _, _ = EXTENDED_PRODUCT.unpack(data)
-        self.weighing.select_product(plu, int.from_bytes(price, "little"), tare, bool(flags & 0x80))
+        self.weighing.select_product(
+            plu, int.from_bytes(price, "little"), tare, bool(flags & 0x80)
+        )
         return 0
 
     def reset_product(self):
@@ -573,7 +730,7 @@ class Scale:
         structure = STRUCTURES[self.catalog.get_setting("barcode_structure", 7)]
         if not structure:
             return 14
-        code = int(barcode[structure.index("C"):structure.rindex("C") + 1])
+        code = int(barcode[structure.index("C") : structure.rindex("C") + 1])
         return self.keyboard.lookup_product(code, True, self)
 
     def set_display_setting(self, command, value):
@@ -611,7 +768,7 @@ class Scale:
         width, _ = BATCH_RECORDS[command]
         with self.catalog.db:
             for offset in range(0, len(payload), width):
-                record = payload[offset:offset + width]
+                record = payload[offset : offset + width]
                 if command == 0x55:
                     plu = int.from_bytes(record[:2], "little")
                     error = self.write_product(plu, record[2:], basic=False)
@@ -637,12 +794,27 @@ class Scale:
                 return 136
             data = to_extended(data)
 
-        code, name, name2, price, priority, shelf_life, tare, group, message, flags, _, expiry = (
-            EXTENDED_PRODUCT.unpack(data)
-        )
+        (
+            code,
+            name,
+            name2,
+            price,
+            priority,
+            shelf_life,
+            tare,
+            group,
+            message,
+            flags,
+            _,
+            expiry,
+        ) = EXTENDED_PRODUCT.unpack(data)
         price_cents = int.from_bytes(price, "little")
         group_is_date = self.catalog.get_setting("group_purpose")
-        production_day, production_month, production_year = group >> 11, (group >> 7) & 15, group & 127
+        production_day, production_month, production_year = (
+            group >> 11,
+            (group >> 7) & 15,
+            group & 127,
+        )
         invalid_fields = (
             (not 1 <= code <= 999999, 130),
             (price_cents > MAX_PRICE, 131),
@@ -651,7 +823,11 @@ class Scale:
             (not group_is_date and group > 9999, 134),
             (message > max_messages, 135),
             (not valid_date(*expiry), 142),
-            (group_is_date and not valid_date(production_day, production_month, production_year), 143),
+            (
+                group_is_date
+                and not valid_date(production_day, production_month, production_year),
+                143,
+            ),
             (((flags >> 4) & 7) > 4, 144),
             ((priority >> 4) > 14, 154),
         )
@@ -673,5 +849,7 @@ class Scale:
             for part in (name, name2)
         ).strip()
         rubles, kopecks = divmod(price_cents, 100)
-        logging.debug("PLU %d: code %d, %s, %d.%02d RUB", plu, code, name_lines, rubles, kopecks)
+        logger.debug(
+            "PLU %d: code %d, %s, %d.%02d RUB", plu, code, name_lines, rubles, kopecks
+        )
         return 0

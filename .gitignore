@@ -1,6 +1,9 @@
 shtrih-off-files/
 .opencode/
 __pycache__/
+/.venv/
+/.ruff_cache/
+/dist/
 /scale.sqlite
 /scale.sqlite-journal
 /scale.sqlite-shm

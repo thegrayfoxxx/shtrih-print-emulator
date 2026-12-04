@@ -2,9 +2,8 @@
 
 import struct
 
-from barcodes import ean13_check_digit
-from weighing import MAX_PRICE
-
+from .barcodes import ean13_check_digit
+from .weighing import MAX_PRICE
 
 KEYBOARD_SETTINGS = {
     0x80: ("change_plu_price", 1, 1),
@@ -14,18 +13,27 @@ KEYBOARD_SETTINGS = {
     0xB2: ("functional_keys", 0x18, 0x1F),
 }
 KEYBOARD_REQUEST_SIZES = {
-    0x08: 6,   # Emulate physical key
-    0xB0: 6,   # Read shortcut
+    0x08: 6,  # Emulate physical key
+    0xB0: 6,  # Read shortcut
     0xB1: 11,  # Program shortcut
     **dict.fromkeys(KEYBOARD_SETTINGS, 5),
     **{command + 1: 6 for command in KEYBOARD_SETTINGS},
 }
 
 HOTKEY_BOUNDS = {
-    0x00: (0, MAX_PRICE), 0x02: (1, 999999), 0x03: (0, 1),
-    0x27: (0, 2), 0x29: (0, 1), 0x47: (0, 15), 0x49: (0, 15),
-    0x71: (0, 14), 0x79: (0, 1), 0x7B: (0, 1), 0x7D: (0, 2),
-    0x85: (0, 1), 0x8B: (0, 1),
+    0x00: (0, MAX_PRICE),
+    0x02: (1, 999999),
+    0x03: (0, 1),
+    0x27: (0, 2),
+    0x29: (0, 1),
+    0x47: (0, 15),
+    0x49: (0, 15),
+    0x71: (0, 14),
+    0x79: (0, 1),
+    0x7B: (0, 1),
+    0x7D: (0, 2),
+    0x85: (0, 1),
+    0x8B: (0, 1),
 }
 PARAMETERLESS_HOTKEYS = {0x04, 0x05, 0x06, 0x07, *range(0x09, 0x10), 0xFF}
 
@@ -55,9 +63,14 @@ class Keyboard:
 
     @property
     def mode(self):
-        return (int(self.programming_shortcut) | (self.total_mode << 4)
-                | ((self.admin_mode == "password") << 11) | ((self.admin_mode == "system") << 12)
-                | (self.price_pending << 13) | ((self.lookup is not None or self.barcode_entry) << 15))
+        return (
+            int(self.programming_shortcut)
+            | (self.total_mode << 4)
+            | ((self.admin_mode == "password") << 11)
+            | ((self.admin_mode == "system") << 12)
+            | (self.price_pending << 13)
+            | ((self.lookup is not None or self.barcode_entry) << 15)
+        )
 
     def submode(self, weighing):
         return (self.quantity_mode and weighing.piece) << 5
@@ -88,8 +101,12 @@ class Keyboard:
         if command == 0xB0:
             return 0, catalog.get_setting(name, 0xFF).to_bytes(5, "little")
         function, value = struct.unpack_from("<BI", payload, 1)
-        bounds = (1, catalog.capacity[0]) if function == 1 else HOTKEY_BOUNDS.get(function)
-        if function not in PARAMETERLESS_HOTKEYS and (bounds is None or not bounds[0] <= value <= bounds[1]):
+        bounds = (
+            (1, catalog.capacity[0]) if function == 1 else HOTKEY_BOUNDS.get(function)
+        )
+        if function not in PARAMETERLESS_HOTKEYS and (
+            bounds is None or not bounds[0] <= value <= bounds[1]
+        ):
             return 124, b""
         with catalog.db:
             catalog.set_setting(name, function | (value << 8))
@@ -126,7 +143,10 @@ class Keyboard:
             return 123
         if 0x30 <= code <= 0x39 or code == 0x19:
             return self.enter_digits("00" if code == 0x19 else chr(code), scale)
-        if not self.profile.direct_shortcut_codes and 0x80 <= code < 0x80 + self.profile.shortcuts:
+        if (
+            not self.profile.direct_shortcut_codes
+            and 0x80 <= code < 0x80 + self.profile.shortcuts
+        ):
             return self.activate_number(code - 0x7F, scale)
         if code in (0x01, 0x0C):
             return self.confirm_product(code, scale)
@@ -168,7 +188,11 @@ class Keyboard:
             if not self.upper:
                 self.programming_shortcut = True
                 return 0
-            if not weight.plu or not scale.catalog.get_setting("store_plu_price") or scale.prepack_locked:
+            if (
+                not weight.plu
+                or not scale.catalog.get_setting("store_plu_price")
+                or scale.prepack_locked
+            ):
                 return 123
             self.price_pending = True
             return 0
@@ -263,7 +287,11 @@ class Keyboard:
             return 145
         if scale.weighing.plu and not scale.catalog.get_setting("change_plu_price", 1):
             return 123
-        if not scale.weighing.plu and value and scale.catalog.get_setting("forbid_free_price"):
+        if (
+            not scale.weighing.plu
+            and value
+            and scale.catalog.get_setting("forbid_free_price")
+        ):
             return 123
         scale.weighing.price = value
         return 0
@@ -276,7 +304,11 @@ class Keyboard:
             self.clear_input()
             self.admin_mode = "password"
             return 0
-        lookup = scale.catalog.get_setting("plu_access") if self.lookup is None else self.lookup
+        lookup = (
+            scale.catalog.get_setting("plu_access")
+            if self.lookup is None
+            else self.lookup
+        )
         if not self.digits:
             self.lookup = lookup
             return 0

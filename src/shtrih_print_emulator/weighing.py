@@ -2,7 +2,6 @@
 
 import struct
 
-
 MAX_GRAMS = 15000
 MIN_GRAMS = 100
 DIVISION_GRAMS = 5
@@ -66,7 +65,11 @@ class Summator:
         if (prepack and not amount) or (not prepack and not cost):
             return 147, b""
         total_limit = 9999 if weighing.piece else 65535
-        if self.total + cost > MAX_PRICE or self.amount + amount > total_limit or self.count >= 255:
+        if (
+            self.total + cost > MAX_PRICE
+            or self.amount + amount > total_limit
+            or self.count >= 255
+        ):
             return 147, b""
         self.previous = (self.total, self.amount, self.count)
         self.total += cost
@@ -149,9 +152,13 @@ class Weighing:
             return (0, struct.pack("<h", self.net)) if self.fixed else (152, b"")
         if command == 0x39:
             error, cost = self.cost()
-            return error, struct.pack("<hIIB", self.amount, self.price, cost, self.piece)
+            return error, struct.pack(
+                "<hIIB", self.amount, self.price, cost, self.piece
+            )
         if command == 0x3A:
-            return 0, struct.pack("<BhhB", self.flags, self.amount, self.tare, self.piece)
+            return 0, struct.pack(
+                "<BhhB", self.flags, self.amount, self.tare, self.piece
+            )
         if command == 0x30:
             if not self.stable or self.grams > ZERO_RANGE_GRAMS:
                 return 150, b""

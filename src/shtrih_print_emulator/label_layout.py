@@ -2,37 +2,162 @@
 
 from dataclasses import dataclass
 
-
 FORMAT_LENGTHS = (30, 40, 50, 60, 40, 60, 80, 90, 100, 120)
 BASIC_POSITIONS = (
-    "name", "shop", "date", "time", "expires", "amount", "tare", "price", "number", "scale",
-    "group", "message", "cost", "barcode", "packed_title", "expires_title", "amount_title",
-    "price_title", "cost_title", "image1", "image2", "frame_start", "frame_end", "plu", "code", "purchases",
+    "name",
+    "shop",
+    "date",
+    "time",
+    "expires",
+    "amount",
+    "tare",
+    "price",
+    "number",
+    "scale",
+    "group",
+    "message",
+    "cost",
+    "barcode",
+    "packed_title",
+    "expires_title",
+    "amount_title",
+    "price_title",
+    "cost_title",
+    "image1",
+    "image2",
+    "frame_start",
+    "frame_end",
+    "plu",
+    "code",
+    "purchases",
 )
 EXTRA_POSITIONS = (
-    "image3", "image4", "shelf_days", "manufactured", "gross", "calculated_net", "equivalent",
-    "shelf_title", "manufactured_title", "gross_title", "text1", "text2", "text3", "text4", "text5",
+    "image3",
+    "image4",
+    "shelf_days",
+    "manufactured",
+    "gross",
+    "calculated_net",
+    "equivalent",
+    "shelf_title",
+    "manufactured_title",
+    "gross_title",
+    "text1",
+    "text2",
+    "text3",
+    "text4",
+    "text5",
 )
 PICTURE_FIELDS = ("image1", "image2", "image3", "image4")
-FONT_FIELDS = tuple(field for field in BASIC_POSITIONS + EXTRA_POSITIONS
-                    if field not in (*PICTURE_FIELDS, "barcode", "frame_start", "frame_end"))
+FONT_FIELDS = tuple(
+    field
+    for field in BASIC_POSITIONS + EXTRA_POSITIONS
+    if field not in (*PICTURE_FIELDS, "barcode", "frame_start", "frame_end")
+)
 TEXT_ORDER = (
-    "name", "shop", "date", "time", "expires", "manufactured", "shelf_days", "amount", "calculated_net",
-    "gross", "tare", "price", "number", "scale", "group", "message", "cost", "equivalent",
-    "packed_title", "expires_title", "amount_title", "price_title", "cost_title", "shelf_title",
-    "manufactured_title", "gross_title", "text1", "text2", "text3", "text4", "text5", "code", "plu", "purchases",
+    "name",
+    "shop",
+    "date",
+    "time",
+    "expires",
+    "manufactured",
+    "shelf_days",
+    "amount",
+    "calculated_net",
+    "gross",
+    "tare",
+    "price",
+    "number",
+    "scale",
+    "group",
+    "message",
+    "cost",
+    "equivalent",
+    "packed_title",
+    "expires_title",
+    "amount_title",
+    "price_title",
+    "cost_title",
+    "shelf_title",
+    "manufactured_title",
+    "gross_title",
+    "text1",
+    "text2",
+    "text3",
+    "text4",
+    "text5",
+    "code",
+    "plu",
+    "purchases",
 )
 FONT_DIMENSIONS = ((8, 8), (8, 24), (8, 16), (8, 32), (16, 64), (12, 24), (12, 48))
-LINE_LENGTHS = bytes((8, 8, 8, 6, 6, 7, 4, 2, 4, 7, 9, 8, 6, 12, 9, 5, 6, 3,
-                      4, 8, 6, 6, 7, 12, 16, 12, 0, 0, 0, 0, 0))
+LINE_LENGTHS = bytes(
+    (
+        8,
+        8,
+        8,
+        6,
+        6,
+        7,
+        4,
+        2,
+        4,
+        7,
+        9,
+        8,
+        6,
+        12,
+        9,
+        5,
+        6,
+        3,
+        4,
+        8,
+        6,
+        6,
+        7,
+        12,
+        16,
+        12,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+)
 LINE_FIELDS = (
-    "date", "time", "expires", "amount", "tare", "price", "number", "scale", "group", "cost",
-    "packed_title", "expires_title", "amount_title", "price_title", "cost_title",
-    "plu", "code", "purchases", "shelf_days", "manufactured", "gross", "calculated_net", "equivalent",
-    "shelf_title", "manufactured_title", "gross_title",
+    "date",
+    "time",
+    "expires",
+    "amount",
+    "tare",
+    "price",
+    "number",
+    "scale",
+    "group",
+    "cost",
+    "packed_title",
+    "expires_title",
+    "amount_title",
+    "price_title",
+    "cost_title",
+    "plu",
+    "code",
+    "purchases",
+    "shelf_days",
+    "manufactured",
+    "gross",
+    "calculated_net",
+    "equivalent",
+    "shelf_title",
+    "manufactured_title",
+    "gross_title",
 )
 NUMERIC_FIELDS = {
-    field: width for field, width in zip(LINE_FIELDS, LINE_LENGTHS) if not field.endswith("_title")
+    field: width
+    for field, width in zip(LINE_FIELDS, LINE_LENGTHS)
+    if not field.endswith("_title")
 }
 LAYOUT_WIDTHS = {0xA0: 54, 0xA2: 40, 0xA4: 39}
 TEXT_WIDTHS = {0x90: 28, 0x92: 28, 0x94: 28, 0x99: 30}
@@ -41,9 +166,18 @@ ASSET_REQUEST_SIZES = {
     **{code: 6 for code in LAYOUT_WIDTHS},
     **{code + 1: 6 + width for code, width in LAYOUT_WIDTHS.items()},
     **{code: 5 + int(code in INDEXED_TEXT_LIMITS) for code in TEXT_WIDTHS},
-    **{code + 1: 5 + int(code in INDEXED_TEXT_LIMITS) + width for code, width in TEXT_WIDTHS.items()},
-    0xA6: 5, 0xA7: 5,
-    0xC0: 109, 0xC1: 7, 0xC2: 7, 0xC3: 8, 0xC4: 6, 0xC5: 6,
+    **{
+        code + 1: 5 + int(code in INDEXED_TEXT_LIMITS) + width
+        for code, width in TEXT_WIDTHS.items()
+    },
+    0xA6: 5,
+    0xA7: 5,
+    0xC0: 109,
+    0xC1: 7,
+    0xC2: 7,
+    0xC3: 8,
+    0xC4: 6,
+    0xC5: 6,
 }
 
 
@@ -81,15 +215,20 @@ def positions(data, fields):
     offset = 0
     for field in fields:
         width = 3 if field == "barcode" else 2
-        yield field, tuple(data[offset:offset + width])
+        yield field, tuple(data[offset : offset + width])
         offset += width
 
 
 def builtin_layout(number):
     """Positions for the emulator's built-in preview, not a firmware dump."""
     length = FORMAT_LENGTHS[number]
-    coordinates = {"name": (1, 2), "price": (1, 6), "cost": (25, 6), "amount": (1, 9),
-                   "barcode": (3, length - 10, 7)}
+    coordinates = {
+        "name": (1, 2),
+        "price": (1, 6),
+        "cost": (25, 6),
+        "amount": (1, 9),
+        "barcode": (3, length - 10, 7),
+    }
     return bytes((length,)) + b"".join(
         bytes(coordinates.get(field, (0, 0, 0) if field == "barcode" else (0, 0)))
         for field in BASIC_POSITIONS
@@ -111,7 +250,11 @@ class Layout:
                 if field in NUMERIC_FIELDS:
                     lines = tuple(line.rjust(NUMERIC_FIELDS[field]) for line in lines)
                 font = self.fonts[field]
-                currency = currencies.get(field, b"") if currencies and FONT_DIMENSIONS[font][1] >= 24 else b""
+                currency = (
+                    currencies.get(field, b"")
+                    if currencies and FONT_DIMENSIONS[font][1] >= 24
+                    else b""
+                )
                 result.append(PositionedText(position, lines, font, currency))
         for name, image in images.items():
             override, size, pixels, caption = image
@@ -189,15 +332,17 @@ class LabelAssets:
         elif command == 0xA3:
             if data[30] > 1 or not self.validate_coords(data, EXTRA_POSITIONS):
                 return 124, b""
-        elif any(font >= len(FONT_DIMENSIONS) for font in data[:len(FONT_FIELDS)]):
+        elif any(font >= len(FONT_DIMENSIONS) for font in data[: len(FONT_FIELDS)]):
             return 124, b""
         self.save(f"layout-{command - 1}-{number}", data)
         return 0, b""
 
     @staticmethod
     def validate_coords(data, fields):
-        return all(valid_position(*values[:2]) and (len(values) == 2 or values[2] <= 120)
-                   for _, values in positions(data, fields))
+        return all(
+            valid_position(*values[:2]) and (len(values) == 2 or values[2] <= 120)
+            for _, values in positions(data, fields)
+        )
 
     def text_command(self, command, payload):
         code = command if command in TEXT_WIDTHS else command - 1
@@ -218,8 +363,10 @@ class LabelAssets:
         return decode_text(self.catalog.read_message(number, line))
 
     def currencies(self):
-        return {field: self.catalog.label_data(f"print-currency-{index}")
-                for index, field in enumerate(("cost", "equivalent"), start=1)}
+        return {
+            field: self.catalog.label_data(f"print-currency-{index}")
+            for index, field in enumerate(("cost", "equivalent"), start=1)
+        }
 
     def layout(self, number):
         basic = self.layout_bytes(0xA0, number)
@@ -240,7 +387,7 @@ class LabelAssets:
             return 164
         dimensions = bytes((width, height))
         offset = (block - 1) * 100
-        chunk = payload[4:4 + min(100, size - offset)]
+        chunk = payload[4 : 4 + min(100, size - offset)]
         if block == 1:
             assembled = chunk
         else:
@@ -249,9 +396,15 @@ class LabelAssets:
                 assembled = previous + chunk
             else:
                 completed = self.catalog.label_data(f"image-{number}")
-                if dimensions == previous_dimensions and previous[offset:offset + len(chunk)] == chunk:
+                if (
+                    dimensions == previous_dimensions
+                    and previous[offset : offset + len(chunk)] == chunk
+                ):
                     return 0
-                if completed[:2] == dimensions and completed[2 + offset:2 + offset + len(chunk)] == chunk:
+                if (
+                    completed[:2] == dimensions
+                    and completed[2 + offset : 2 + offset + len(chunk)] == chunk
+                ):
                     return 0
                 return 164
         if len(assembled) == size:
@@ -269,6 +422,13 @@ class LabelAssets:
             number = index + 1
             data = self.catalog.label_data(f"image-{number}")
             if data:
-                override = tuple(self.catalog.label_data(f"image-pos-{number}", bytes(2)))
-                result[name] = (override, tuple(data[:2]), data[2:], certificate if index == 0 else "")
+                override = tuple(
+                    self.catalog.label_data(f"image-pos-{number}", bytes(2))
+                )
+                result[name] = (
+                    override,
+                    tuple(data[:2]),
+                    data[2:],
+                    certificate if index == 0 else "",
+                )
         return result

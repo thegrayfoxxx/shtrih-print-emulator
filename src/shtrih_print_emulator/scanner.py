@@ -2,6 +2,8 @@
 
 import logging
 
+logger = logging.getLogger(__name__)
+
 
 class BarcodeScanner:
     def __init__(self, scale):
@@ -15,7 +17,7 @@ class BarcodeScanner:
                 if not self.invalid and len(self.digits) == 13:
                     digits = self.digits.decode("ascii")
                     result = self.scale.scan_ean13(digits)
-                    logging.info("Scanner %s: result %d", digits, result)
+                    logger.info("Scanner %s: result %d", digits, result)
                 self.digits.clear()
                 self.invalid = False
             elif not self.invalid:
