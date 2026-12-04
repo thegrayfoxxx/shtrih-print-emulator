@@ -1,6 +1,6 @@
 [project]
 name = "shtrih-print-emulator"
-version = "1.0.0"
+version = "1.0.1"
 description = "ШТРИХ-ПРИНТ scale emulator for Ethernet and RS-232C"
 readme = "README.md"
 license = "MIT"
