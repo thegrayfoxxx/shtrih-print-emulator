@@ -3,6 +3,8 @@ name = "shtrih-print-emulator"
 version = "0.1.0"
 description = "ШТРИХ-ПРИНТ scale emulator for Ethernet and RS-232C"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = []
 
