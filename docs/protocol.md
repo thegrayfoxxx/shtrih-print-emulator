@@ -27,8 +27,8 @@
 Пример двух экземпляров на одном UDP-порту. Запустите их в разных терминалах:
 
 ```console
-uv run shtrih-print-emulator --host 127.0.0.1 --port 1111 --broadcast-address 127.255.255.255 --database scale-1.sqlite --serial-number 1
-uv run shtrih-print-emulator --host 127.0.0.2 --port 1111 --broadcast-address 127.255.255.255 --database scale-2.sqlite --serial-number 2
+shtrih-print-emulator --host 127.0.0.1 --port 1111 --broadcast-address 127.255.255.255 --database scale-1.sqlite --serial-number 1
+shtrih-print-emulator --host 127.0.0.2 --port 1111 --broadcast-address 127.255.255.255 --database scale-2.sqlite --serial-number 2
 ```
 
 1. Отправьте `0Ah` на unicast-адрес каждого экземпляра.

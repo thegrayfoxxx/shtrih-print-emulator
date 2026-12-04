@@ -6,15 +6,54 @@
 
 ## Быстрый старт
 
-Требуются [uv](https://docs.astral.sh/uv/getting-started/installation/) и Python 3.11 или новее. Из корня репозитория на Windows или Linux:
+Эмулятор доступен на [PyPI](https://pypi.org/project/shtrih-print-emulator/) и требует Python 3.11 или новее. На Windows или Linux установите его в активированном виртуальном окружении Python:
 
 ```console
-uv run shtrih-print-emulator --database scale.sqlite --console
+python -m pip install shtrih-print-emulator
+shtrih-print-emulator --database scale.sqlite --console
 ```
 
 Эмулятор слушает `127.0.0.1:1111` по UDP. В драйвере укажите **порт получателя `1111`**, отдельный **порт отправителя `2111`** и пароль `30` (на проводе — `0030`). Для первой проверки отключите синхронизацию UDP и широковещание. `scale.sqlite` сохраняет каталог и настройки между запусками; без `--database` они хранятся в памяти.
 
 Введите `mass 1250`, чтобы подать нагрузку 1,250 кг, и `display`, чтобы посмотреть состояние. Для проверки загрузки товаров через фирменный драйвер см. [инструкцию для Windows](https://github.com/thegrayfoxxx/shtrih-print-emulator/blob/main/docs/windows.md).
+
+### Установка через uv
+
+Чтобы установить эмулятор как отдельную команду через [uv](https://docs.astral.sh/uv/getting-started/installation/):
+
+```console
+uv tool install shtrih-print-emulator
+shtrih-print-emulator --database scale.sqlite --console
+```
+
+Чтобы добавить эмулятор в существующий проект на uv, выполните из корня этого проекта:
+
+```console
+uv add shtrih-print-emulator
+uv run shtrih-print-emulator --database scale.sqlite --console
+```
+
+### Печать в PNG и последовательные порты
+
+Опция `labels` нужна для печати в PNG, `serial` — для RS‑232C и последовательного сканера. Если нужны обе, используйте один из вариантов установки:
+
+```console
+python -m pip install "shtrih-print-emulator[labels,serial]"
+uv tool install "shtrih-print-emulator[labels,serial]"
+uv add "shtrih-print-emulator[labels,serial]"
+```
+
+Если нужна только одна опция, укажите её в квадратных скобках: `[labels]` или `[serial]`.
+
+### Запуск из клона репозитория
+
+Из корня клона:
+
+```console
+uv run shtrih-print-emulator --database scale.sqlite --console
+```
+
+Чтобы подключить опции при запуске из клона, добавьте `--extra labels` и/или `--extra serial` после `uv run`.
 
 ## Возможности
 
@@ -22,8 +61,8 @@ uv run shtrih-print-emulator --database scale.sqlite --console
 | --- | --- |
 | Каталог ПЛУ, сообщения и пакетная загрузка | Базовый запуск; сторонние Python-библиотеки не нужны |
 | Взвешивание, тара, клавиатура и сумматор | `--console` — [команды стенда](https://github.com/thegrayfoxxx/shtrih-print-emulator/blob/main/docs/usage.md#операторская-консоль) |
-| Обычные, итоговые и тестовые этикетки, EAN‑13 и EAN‑5 | `uv run --extra labels shtrih-print-emulator --console --labels-dir labels` |
-| RS‑232C или сканер при основном обмене по UDP | `uv run --extra serial shtrih-print-emulator` с `--serial-port` или `--scanner-port` |
+| Обычные, итоговые и тестовые этикетки, EAN‑13 и EAN‑5 | Опция `labels`; запуск с `--labels-dir labels` |
+| RS‑232C или сканер при основном обмене по UDP | Опция `serial`; запуск с `--serial-port` или `--scanner-port` |
 | Несколько экземпляров и широковещательная загрузка | Отдельная база для каждого экземпляра; broadcast-приём доступен на Linux |
 
 ## Документация

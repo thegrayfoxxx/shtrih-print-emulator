@@ -6,10 +6,10 @@
 
 ## Сначала проверьте соединение
 
-Из корня проекта в PowerShell:
+После [установки эмулятора](../README.md#быстрый-старт) запустите в PowerShell:
 
 ```powershell
-uv run shtrih-print-emulator --database scale.sqlite --verbose
+shtrih-print-emulator --database scale.sqlite --verbose
 ```
 
 | Поле драйвера | Значение |

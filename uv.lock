@@ -128,7 +128,7 @@ wheels = [
 
 [[package]]
 name = "shtrih-print-emulator"
-version = "1.0.1"
+version = "1.0.2"
 source = { editable = "." }
 
 [package.optional-dependencies]
