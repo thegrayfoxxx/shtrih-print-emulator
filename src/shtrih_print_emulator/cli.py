@@ -1,4 +1,4 @@
-"""ШТРИХ-ПРИНТ 4.5 UDP and RS-232C emulator."""
+"""SHTRIH-PRINT 4.5 UDP and RS-232C emulator."""
 
 import argparse
 import logging
