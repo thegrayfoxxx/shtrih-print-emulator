@@ -17,6 +17,16 @@ shtrih-print-emulator --database scale.sqlite --console
 
 Введите `mass 1250`, чтобы подать нагрузку 1,250 кг, и `display`, чтобы посмотреть состояние. Для проверки загрузки товаров через фирменный драйвер см. [инструкцию для Windows](https://github.com/thegrayfoxxx/shtrih-print-emulator/blob/main/docs/windows.md).
 
+### Загрузка товаров с сообщениями
+
+Если драйвер передаёт ПЛУ со ссылками на дополнительные тексты, запустите эмулятор с новой или пустой базой и раскладкой `1`:
+
+```console
+shtrih-print-emulator --database loader.sqlite --layout 1
+```
+
+Раскладка сохраняется в файле базы. Если тексты не нужны, `--ignore-plu-message` позволяет принимать такие ПЛУ в раскладке `0`, обнуляя ссылки на сообщения. Отдельная загрузка текстов в раскладке `0` недоступна. Подробнее — в [руководстве по запуску](https://github.com/thegrayfoxxx/shtrih-print-emulator/blob/main/docs/usage.md#загрузка-плу-с-сообщениями).
+
 ### Установка через uv
 
 Чтобы установить эмулятор как отдельную команду через [uv](https://docs.astral.sh/uv/getting-started/installation/):
@@ -59,7 +69,7 @@ uv run shtrih-print-emulator --database scale.sqlite --console
 
 | Что нужно | Как запустить или проверить |
 | --- | --- |
-| Каталог ПЛУ, сообщения и пакетная загрузка | Базовый запуск; сторонние Python-библиотеки не нужны |
+| Каталог ПЛУ, сообщения и пакетная загрузка | Для сообщений используйте `--layout 1` на пустой базе; сторонние Python-библиотеки не нужны |
 | Взвешивание, тара, клавиатура и сумматор | `--console` — [команды стенда](https://github.com/thegrayfoxxx/shtrih-print-emulator/blob/main/docs/usage.md#операторская-консоль) |
 | Обычные, итоговые и тестовые этикетки, EAN‑13 и EAN‑5 | Опция `labels`; запуск с `--labels-dir labels` |
 | RS‑232C или сканер при основном обмене по UDP | Опция `serial`; запуск с `--serial-port` или `--scanner-port` |

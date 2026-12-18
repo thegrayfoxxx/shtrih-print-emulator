@@ -8,6 +8,7 @@ from contextlib import closing
 from queue import SimpleQueue
 from threading import Thread
 
+from .catalog import LAYOUTS
 from .label_png import PngRenderer
 from .printer import PRINTER_FAULTS
 from .profiles import PROFILES
@@ -96,6 +97,17 @@ def main():
         help="SQLite catalog file (default: in memory)",
     )
     parser.add_argument(
+        "--layout",
+        type=int,
+        choices=range(len(LAYOUTS)),
+        help="Set the catalog layout at startup (changing it requires an empty catalog)",
+    )
+    parser.add_argument(
+        "--ignore-plu-message",
+        action="store_true",
+        help="In layout 0, save incoming PLUs without their message references",
+    )
+    parser.add_argument(
         "--broadcast-address", help="IPv4 broadcast address to bind (Linux only)"
     )
     parser.add_argument(
@@ -166,8 +178,18 @@ def main():
             renderer=renderer,
             model=args.model,
             pack_max_kg=args.pack_max_kg,
+            ignore_plu_message=args.ignore_plu_message,
         )
         with closing(scale):
+            if args.layout is not None:
+                if not scale.catalog.set_layout_if_empty(args.layout):
+                    current = scale.catalog.get_setting("layout")
+                    if current != args.layout:
+                        raise ValueError(
+                            f"Cannot apply --layout {args.layout}: the database is not "
+                            f"empty and uses layout {current}"
+                        )
+                logger.info("Catalog layout: %d", args.layout)
             scale.set_mass(args.mass)
             console_inputs = None
             if args.console:

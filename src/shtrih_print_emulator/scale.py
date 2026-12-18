@@ -177,12 +177,14 @@ class Scale:
         renderer=None,
         model="standard",
         pack_max_kg=None,
+        ignore_plu_message=False,
     ):
         self.initial_password = password
         self.special_password = special_password.encode("ascii")
         self.serial_number = serial_number
         self.profile = PROFILES[model]
         self.catalog = Catalog(database)
+        self.ignore_plu_message = ignore_plu_message
         self.failed_attempts = 0
         self.clock = clock
         self.now = now
@@ -815,8 +817,8 @@ class Scale:
 
         (
             code,
-            _,
-            _,
+            name,
+            name2,
             price,
             priority,
             shelf_life,
@@ -824,18 +826,19 @@ class Scale:
             group,
             message,
             flags,
-            _,
+            certificate,
             expiry,
         ) = EXTENDED_PRODUCT.unpack(data)
         price_cents = int.from_bytes(price, "little")
         group_is_date = self.catalog.get_setting("group_purpose")
+        drop_message = self.ignore_plu_message and max_messages == 0 and message != 0
         invalid_fields = (
             (not 1 <= code <= 999999, 130),
             (price_cents > MAX_PRICE, 131),
             (shelf_life > 9999, 132),
             (tare > MAX_TARE_GRAMS, 133),
             (not group_is_date and group > 9999, 134),
-            (message > max_messages, 135),
+            (message > max_messages and not drop_message, 135),
             (not valid_date(*expiry), 142),
             (group_is_date and not valid_date(*unpack_group_date(group)), 143),
             (((flags >> 4) & 7) > 4, 144),
@@ -845,6 +848,24 @@ class Scale:
             if invalid:
                 return error
 
+        if drop_message:
+            data = EXTENDED_PRODUCT.pack(
+                code,
+                name,
+                name2,
+                price,
+                priority,
+                shelf_life,
+                tare,
+                group,
+                0,
+                flags,
+                certificate,
+                expiry,
+            )
+            logger.info(
+                "PLU %d: ignored message reference %d in layout 0", plu, message
+            )
         self.catalog.write_product(plu, code, data)
         if self.weighing.plu == plu:
             weight = self.weighing

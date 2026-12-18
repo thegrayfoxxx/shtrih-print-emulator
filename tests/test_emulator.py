@@ -1,10 +1,13 @@
 import struct
+import sys
 import unittest
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
+from shtrih_print_emulator import cli
 from shtrih_print_emulator.barcodes import build_ean13
 from shtrih_print_emulator.label_layout import PositionedImage, PositionedText
 from shtrih_print_emulator.printer import Label
@@ -53,6 +56,44 @@ def printed_label(scale: Scale) -> Label:
     label = scale.printer.last_label
     assert label is not None, "Expected the scale to print a label"
     return label
+
+
+class CatalogStartupTests(unittest.TestCase):
+    def test_layout_flag_persists_and_rejects_changes_to_populated_database(self):
+        with (
+            TemporaryDirectory() as directory,
+            mock.patch.object(cli, "serve") as serve,
+            mock.patch.object(cli.logging, "basicConfig"),
+        ):
+            path = Path(directory) / "scale.sqlite"
+            args = ["shtrih-print-emulator", "--database", str(path), "--layout"]
+            with mock.patch.object(sys, "argv", args + ["1"]):
+                cli.main()
+            serve.assert_called_once()
+
+            body = b"\x570030\x01\0" + extended_product(12990, message=102)
+            with closing(Scale(database=path)) as scale:
+                self.assertEqual(scale.catalog.capacity, (13700, 4000, 4))
+                self.assertEqual(scale.execute(0x57, body), (0, b""))
+
+            serve.reset_mock()
+            with mock.patch.object(sys, "argv", args + ["1"]):
+                cli.main()
+            serve.assert_called_once()
+
+            serve.reset_mock()
+            with (
+                mock.patch.object(sys, "argv", args + ["0"]),
+                self.assertLogs(cli.logger, level="ERROR") as log,
+                self.assertRaises(SystemExit) as exit_status,
+            ):
+                cli.main()
+            self.assertEqual(exit_status.exception.code, 1)
+            self.assertIn("uses layout 1", log.output[0])
+            serve.assert_not_called()
+            with closing(Scale(database=path)) as scale:
+                self.assertEqual(scale.catalog.capacity, (13700, 4000, 4))
+                self.assertEqual(scale.execute(0x58, b"\x580030\x01\0"), (0, body[7:]))
 
 
 class ScaleTests(unittest.TestCase):
@@ -189,6 +230,50 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(self.command(0x5A, struct.pack("<I", 1234)), b"\0\x01\0")
         self.assertEqual(self.command(0x54, b"\x01\0"), b"\0")
         self.assertEqual(self.command(0x5A, struct.pack("<I", 1234)), b"\0\x02\0")
+
+    def test_ignore_plu_message_strips_only_references_in_layout_zero(self):
+        basic = product(12990)
+        with_message = basic[:70] + struct.pack("<H", 102) + basic[72:]
+        extended = extended_product(12990, message=102)
+        self.assertEqual(self.command(0x50, b"\x01\0" + with_message), bytes((135,)))
+
+        with closing(Scale(ignore_plu_message=True)) as scale:
+            protocol = UdpProtocol(scale)
+            with self.assertLogs("shtrih_print_emulator.scale", level="INFO") as log:
+                for code, packet, expected in (
+                    (0x50, request(0x50, self.first_plu + with_message), b"\0"),
+                    (0x57, request(0x57, self.first_plu + extended), b"\0"),
+                    (0x55, batch(0x55, b"\x01\0" + extended), b"\0\0\0"),
+                ):
+                    with self.subTest(command=code):
+                        self.assertEqual(protocol.reply(packet, HOST)[3:], expected)
+                        self.assertEqual(
+                            protocol.reply(request(0x51, self.first_plu), HOST)[3:],
+                            b"\0" + basic,
+                        )
+            self.assertEqual(len(log.output), 3)
+            self.assertIn("PLU 1: ignored message reference 102", log.output[0])
+            message = batch(0x59, b"\x66\0\x01" + b" " * 50)
+            self.assertEqual(protocol.reply(message, HOST)[3:], b"\x87\x66\0\x01")
+
+        with closing(Scale(ignore_plu_message=True)) as scale:
+            protocol = UdpProtocol(scale)
+            self.assertEqual(
+                protocol.reply(request(0xD5, b"0030\x01"), HOST)[3:], b"\0"
+            )
+            self.assertEqual(
+                protocol.reply(request(0x57, self.first_plu + extended), HOST)[3:],
+                b"\0",
+            )
+            self.assertEqual(
+                protocol.reply(request(0x58, self.first_plu), HOST)[3:],
+                b"\0" + extended,
+            )
+            invalid = extended_product(12990, message=4001)
+            self.assertEqual(
+                protocol.reply(request(0x57, self.first_plu + invalid), HOST)[3:],
+                bytes((135,)),
+            )
 
     def test_message_batch_reports_bad_line_and_keeps_preceding_lines(self):
         self.assertEqual(self.command(0xD5, b"\x01"), b"\0")
