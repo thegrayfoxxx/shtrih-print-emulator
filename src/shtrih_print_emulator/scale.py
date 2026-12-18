@@ -148,6 +148,10 @@ def to_basic(data):
     )
 
 
+def unpack_group_date(group):
+    return group >> 11, (group >> 7) & 15, group & 127
+
+
 def valid_date(day, month, year):
     if (day, month, year) == (0, 0, 0):
         return True
@@ -291,7 +295,15 @@ class Scale:
             + b"\0\0\x01"
         )
 
-    def execute(self, command, request, *, broadcast=False, serial=False):
+    def execute(
+        self,
+        command,
+        request,
+        *,
+        broadcast=False,
+        serial=False,
+        batch_applied: list[int] | None = None,
+    ):
         if command in BATCH_RECORDS:
             width, maximum = BATCH_RECORDS[command]
             if len(request) < 6:
@@ -473,7 +485,7 @@ class Scale:
         if command == 0x61:
             return 0, struct.pack("<III", *self.catalog.sales_totals())
         if command in BATCH_RECORDS:
-            return self.write_batch(command, request[6:])
+            return self.write_batch(command, request[6:], batch_applied=batch_applied)
         if command in (0x52, 0x53):
             number, line = struct.unpack_from("<HB", request, 5)
             error = self.message_error(number, line)
@@ -659,7 +671,7 @@ class Scale:
         )
         manufactured = None
         if self.catalog.get_setting("group_purpose"):
-            day, month, year = group >> 11, (group >> 7) & 15, group & 127
+            day, month, year = unpack_group_date(group)
             if group and valid_date(day, month, year):
                 manufactured = self.current_time().replace(
                     year=2000 + year, month=month, day=day
@@ -764,8 +776,10 @@ class Scale:
             return 129
         return 0
 
-    def write_batch(self, command, payload):
+    def write_batch(self, command, payload, *, batch_applied: list[int] | None = None):
         width, _ = BATCH_RECORDS[command]
+        saved = 0
+        result = (0, b"\0\0" if command == 0x55 else b"\0\0\0")
         with self.catalog.db:
             for offset in range(0, len(payload), width):
                 record = payload[offset : offset + width]
@@ -773,14 +787,19 @@ class Scale:
                     plu = int.from_bytes(record[:2], "little")
                     error = self.write_product(plu, record[2:], basic=False)
                     if error:
-                        return error, record[:2]
+                        result = error, record[:2]
+                        break
                 else:
                     number, line = struct.unpack_from("<HB", record)
                     error = self.message_error(number, line)
                     if error:
-                        return error, record[:3]
+                        result = error, record[:3]
+                        break
                     self.catalog.write_message(number, line, record[3:])
-        return 0, b"\0\0" if command == 0x55 else b"\0\0\0"
+                saved += 1
+        if batch_applied is not None:
+            batch_applied.append(saved)
+        return result
 
     def write_product(self, plu, data, *, basic):
         max_plu, max_messages, _ = self.catalog.capacity
@@ -796,8 +815,8 @@ class Scale:
 
         (
             code,
-            name,
-            name2,
+            _,
+            _,
             price,
             priority,
             shelf_life,
@@ -810,11 +829,6 @@ class Scale:
         ) = EXTENDED_PRODUCT.unpack(data)
         price_cents = int.from_bytes(price, "little")
         group_is_date = self.catalog.get_setting("group_purpose")
-        production_day, production_month, production_year = (
-            group >> 11,
-            (group >> 7) & 15,
-            group & 127,
-        )
         invalid_fields = (
             (not 1 <= code <= 999999, 130),
             (price_cents > MAX_PRICE, 131),
@@ -823,11 +837,7 @@ class Scale:
             (not group_is_date and group > 9999, 134),
             (message > max_messages, 135),
             (not valid_date(*expiry), 142),
-            (
-                group_is_date
-                and not valid_date(production_day, production_month, production_year),
-                143,
-            ),
+            (group_is_date and not valid_date(*unpack_group_date(group)), 143),
             (((flags >> 4) & 7) > 4, 144),
             ((priority >> 4) > 14, 154),
         )
@@ -844,12 +854,4 @@ class Scale:
             if quantity is not None:
                 weight.quantity = quantity
             self.keyboard.clear_input()
-        name_lines = " ".join(
-            part.rstrip(b"\0 ").decode("cp1251", errors="replace")
-            for part in (name, name2)
-        ).strip()
-        rubles, kopecks = divmod(price_cents, 100)
-        logger.debug(
-            "PLU %d: code %d, %s, %d.%02d RUB", plu, code, name_lines, rubles, kopecks
-        )
         return 0

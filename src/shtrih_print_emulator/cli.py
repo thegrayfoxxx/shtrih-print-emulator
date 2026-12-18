@@ -113,7 +113,12 @@ def main():
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="Also log readiness probes and PLU details",
+        help="Log polling, handshakes, retries and framing diagnostics",
+    )
+    parser.add_argument(
+        "--log-payload",
+        action="store_true",
+        help="Log decoded request fields (including product and message text, excluding passwords)",
     )
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
@@ -144,7 +149,7 @@ def main():
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(levelname)s: %(message)s",
+        format="%(asctime)s %(levelname)s: %(message)s",
     )
     renderer = None
     if args.labels_dir:
@@ -169,7 +174,12 @@ def main():
                 console_inputs = SimpleQueue()
                 Thread(target=read_console, args=(console_inputs,), daemon=True).start()
             if args.serial_port:
-                serve_serial(args.serial_port, scale, console_inputs=console_inputs)
+                serve_serial(
+                    args.serial_port,
+                    scale,
+                    console_inputs=console_inputs,
+                    log_payload=args.log_payload,
+                )
             elif args.scanner_port:
                 with open_port(
                     args.scanner_port,
@@ -188,6 +198,7 @@ def main():
                         broadcast_address=args.broadcast_address,
                         console_inputs=console_inputs,
                         scanner_port=scanner,
+                        log_payload=args.log_payload,
                     )
             else:
                 serve(
@@ -196,12 +207,16 @@ def main():
                     scale,
                     broadcast_address=args.broadcast_address,
                     console_inputs=console_inputs,
+                    log_payload=args.log_payload,
                 )
     except KeyboardInterrupt:
         logger.info("Emulator stopped")
     except OSError as error:
-        parser.exit(1, f"Transport error: {error}\n")
+        logger.error("Transport error: %s", error)
+        parser.exit(1)
     except ValueError as error:
-        parser.exit(1, f"{error}\n")
+        logger.error("%s", error)
+        parser.exit(1)
     except sqlite3.Error as error:
-        parser.exit(1, f"Catalog error: {error}\n")
+        logger.error("Catalog error: %s", error)
+        parser.exit(1)

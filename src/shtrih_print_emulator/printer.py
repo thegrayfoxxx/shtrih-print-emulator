@@ -587,9 +587,10 @@ class Printer:
         self.last_path = path
         self.label_present = not catalog.get_setting("print_stock")
         logger.info(
-            "Printed %s label %04d%s",
+            "Printed %s label %04d%s%s",
             label.kind,
             label.number,
+            " (incomplete)" if incomplete else "",
             f": {path}" if path else "",
         )
         return 9 if incomplete else 0
